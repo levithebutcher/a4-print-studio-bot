@@ -59,6 +59,12 @@ class SignatureInkMode(str, Enum):
     CLEAN_ORIGINAL = "clean_original"
 
 
+class PhotoFitMode(str, Enum):
+    AUTO_FACE = "auto_face"
+    FIT_WHOLE = "fit_whole"
+    FILL_CENTER = "fill_center"
+
+
 class DocMarginPreset(str, Enum):
     COMPACT = "compact"      # 5 mm margin
     STANDARD = "standard"    # 10 mm margin
@@ -120,6 +126,8 @@ class PrintSession:
     passport_count: int = 8
     passport_bg: PassportBgMode = PassportBgMode.ORIGINAL
     # Interactive photo studio edits
+    photo_fit_mode: PhotoFitMode = PhotoFitMode.AUTO_FACE
+    custom_print_size_mm: tuple[float, float] | None = None
     photo_zoom: float = 1.0
     photo_pan_x: float = 0.0
     photo_pan_y: float = 0.0

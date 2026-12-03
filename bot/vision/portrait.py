@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from bot.config import PhysicalSize
-from bot.models import PassportBgMode
+from bot.models import PassportBgMode, PhotoFitMode
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +69,15 @@ def detect_largest_face(bgr: np.ndarray) -> tuple[int, int, int, int] | None:
     )
 
 
-def _crop_with_padding(bgr: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> np.ndarray:
-    """Crop region [y0:y1, x0:x1], padding cleanly if crop extends slightly outside bounds."""
+def _crop_with_padding(
+    bgr: np.ndarray,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    pad_color: tuple[int, int, int] = (255, 255, 255),
+) -> np.ndarray:
+    """Crop region [y0:y1, x0:x1], padding cleanly with solid background color if outside bounds."""
     h, w = bgr.shape[:2]
     pad_left = max(0, -x0)
     pad_top = max(0, -y0)
@@ -84,7 +91,8 @@ def _crop_with_padding(bgr: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> n
             pad_bottom,
             pad_left,
             pad_right,
-            borderType=cv2.BORDER_REPLICATE,
+            borderType=cv2.BORDER_CONSTANT,
+            value=pad_color,
         )
         x0 += pad_left
         x1 += pad_left
@@ -94,12 +102,42 @@ def _crop_with_padding(bgr: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> n
     return bgr[y0:y1, x0:x1]
 
 
+def _fit_whole_aspect(
+    bgr: np.ndarray,
+    target_aspect: float,
+    pad_color: tuple[int, int, int] = (255, 255, 255),
+    zoom_factor: float = 1.0,
+    pan_x: float = 0.0,
+    pan_y: float = 0.0,
+) -> np.ndarray:
+    """Contain-fit entire photo inside target_aspect without cropping edges (unless zoomed > 1)."""
+    h, w = bgr.shape[:2]
+    cur_aspect = w / max(1, h)
+    if cur_aspect >= target_aspect:
+        base_w = float(w)
+        base_h = base_w / target_aspect
+    else:
+        base_h = float(h)
+        base_w = base_h * target_aspect
+
+    zoom = max(0.70, min(2.0, zoom_factor))
+    crop_w = max(20, round(base_w / zoom))
+    crop_h = max(20, round(base_h / zoom))
+
+    cx = w * 0.5 + pan_x * crop_w
+    cy = h * 0.5 + pan_y * crop_h
+    x0 = round(cx - crop_w * 0.5)
+    y0 = round(cy - crop_h * 0.5)
+    return _crop_with_padding(bgr, x0, y0, x0 + crop_w, y0 + crop_h, pad_color=pad_color)
+
+
 def _center_crop_aspect(
     bgr: np.ndarray,
     target_aspect: float,
     zoom_factor: float = 1.0,
     pan_x: float = 0.0,
     pan_y: float = 0.0,
+    pad_color: tuple[int, int, int] = (255, 255, 255),
 ) -> np.ndarray:
     h, w = bgr.shape[:2]
     cur_aspect = w / max(1, h)
@@ -115,10 +153,10 @@ def _center_crop_aspect(
     crop_h = max(20, round(base_h / zoom))
 
     cx = w * 0.5 + pan_x * crop_w
-    cy = h * 0.44 + pan_y * crop_h  # Slightly upper-biased for headshots
+    cy = h * 0.45 + pan_y * crop_h  # Slightly upper-biased for headshots
     x0 = round(cx - crop_w * 0.5)
     y0 = round(cy - crop_h * 0.5)
-    return _crop_with_padding(bgr, x0, y0, x0 + crop_w, y0 + crop_h)
+    return _crop_with_padding(bgr, x0, y0, x0 + crop_w, y0 + crop_h, pad_color=pad_color)
 
 
 def _replace_background_rembg(bgr: np.ndarray, bg_bgr: tuple[int, int, int]) -> np.ndarray | None:
@@ -251,6 +289,7 @@ def frame_passport_photo(
     bg_mode: PassportBgMode = PassportBgMode.ORIGINAL,
     *,
     target_aspect: float | None = None,
+    fit_mode: PhotoFitMode = PhotoFitMode.AUTO_FACE,
     zoom_factor: float = 1.0,
     pan_x: float = 0.0,
     pan_y: float = 0.0,
@@ -258,29 +297,66 @@ def frame_passport_photo(
     contrast: float = 1.0,
     name_date_strip: str | None = None,
 ) -> PortraitResult:
-    """Auto-frame a portrait with optional zoom/pan, background studio cleanup, brightness/contrast, and name/date strip."""
+    """Frame a photo using AUTO_FACE, FIT_WHOLE (no crop), or FILL_CENTER, with studio edits."""
     if target_aspect is None:
         target_aspect = target_size.aspect_ratio if target_size is not None else (35.0 / 45.0)
 
+    pad_color = _BG_BGR_MAP.get(bg_mode, (255, 255, 255))
+    if bg_mode == PassportBgMode.ORIGINAL:
+        # Neutral clean white padding if zoomed out or fit_whole letterboxed
+        pad_color = (255, 255, 255)
+
     face = detect_largest_face(bgr)
+    face_detected = face is not None
     zoom = max(0.65, min(2.0, zoom_factor))
 
-    if face is not None:
+    # For FIT_WHOLE / FILL_CENTER with BG replacement, replace BG first so padded margins match seamlessly
+    work_bgr = bgr
+    if bg_mode != PassportBgMode.ORIGINAL and fit_mode in {PhotoFitMode.FIT_WHOLE, PhotoFitMode.FILL_CENTER}:
+        replaced = _replace_background_rembg(work_bgr, pad_color)
+        if replaced is None:
+            replaced = _replace_background_grabcut(work_bgr, pad_color)
+        work_bgr = replaced
+
+    if fit_mode == PhotoFitMode.FIT_WHOLE:
+        cropped = _fit_whole_aspect(
+            work_bgr,
+            target_aspect=target_aspect,
+            pad_color=pad_color,
+            zoom_factor=zoom,
+            pan_x=pan_x,
+            pan_y=pan_y,
+        )
+    elif fit_mode == PhotoFitMode.FILL_CENTER:
+        cropped = _center_crop_aspect(
+            work_bgr,
+            target_aspect=target_aspect,
+            zoom_factor=zoom,
+            pan_x=pan_x,
+            pan_y=pan_y,
+            pad_color=pad_color,
+        )
+    elif face is not None:
+        h_img, w_img = bgr.shape[:2]
         fx, fy, fw, fh = face
         face_cx = fx + fw * 0.5
-        face_cy = fy + fh * 0.46
+        face_cy = fy + fh * 0.45
 
-        head_ratio = 0.46 if abs(target_aspect - 1.0) < 0.08 else 0.50
-        base_h = max(int(round(fh / head_ratio)), fh + 20)
+        # Natural biometric proportions (~38-40% Haar face height keeps hair + shoulders comfortably)
+        head_ratio = 0.36 if abs(target_aspect - 1.0) < 0.08 else 0.40
+        base_h = max(int(round(fh / head_ratio)), fh + 24)
+        # If input is already a nicely framed portrait (face <= 44% of height), don't crop tighter unnecessarily
+        if fh / max(1, h_img) <= 0.44 and abs(w_img / max(1, h_img) - target_aspect) < 0.25:
+            base_h = max(base_h, round(min(h_img, w_img / target_aspect)))
+
         crop_h = max(24, round(base_h / zoom))
         crop_w = max(24, round(crop_h * target_aspect))
 
         cx = face_cx + pan_x * crop_w
         cy = face_cy + pan_y * crop_h
         x0 = round(cx - crop_w * 0.5)
-        y0 = round(cy - crop_h * 0.43)
-        cropped = _crop_with_padding(bgr, x0, y0, x0 + crop_w, y0 + crop_h)
-        face_detected = True
+        y0 = round(cy - crop_h * 0.41)
+        cropped = _crop_with_padding(bgr, x0, y0, x0 + crop_w, y0 + crop_h, pad_color=pad_color)
     else:
         cropped = _center_crop_aspect(
             bgr,
@@ -288,10 +364,10 @@ def frame_passport_photo(
             zoom_factor=zoom,
             pan_x=pan_x,
             pan_y=pan_y,
+            pad_color=pad_color,
         )
-        face_detected = False
 
-    if bg_mode != PassportBgMode.ORIGINAL:
+    if bg_mode != PassportBgMode.ORIGINAL and fit_mode == PhotoFitMode.AUTO_FACE:
         bg_color = _BG_BGR_MAP.get(bg_mode, (255, 255, 255))
         replaced = _replace_background_rembg(cropped, bg_color)
         if replaced is None:

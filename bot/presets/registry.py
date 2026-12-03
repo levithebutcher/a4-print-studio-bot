@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from bot.config import MM_PER_INCH
+from bot.config import MM_PER_INCH, PhysicalSize
 
 DEFAULT_PRESETS_PATH = Path(__file__).resolve().parent / "exam_presets.json"
 
@@ -177,6 +177,41 @@ def parse_custom_spec(text: str, is_signature: bool = False) -> FormSlotSpec | N
         dpi=dpi,
         allow_name_date_strip=not is_signature,
         hint=f"{w_px}×{h_px} px, {min_kb:g}–{max_kb:g} KB {fmt} @ {dpi} DPI",
+    )
+
+
+def parse_custom_print_size_mm(text: str) -> PhysicalSize | None:
+    """Parse print photo size in mm, cm, or inches (e.g. '35x45mm', '4x6in', '3.5x4.5cm', '50x70')."""
+    cleaned = text.strip().lower()
+    if not cleaned:
+        return None
+    m = re.search(r"(\d+(?:\.\d+)?)\s*[x×*]\s*(\d+(?:\.\d+)?)\s*(mm|cm|in|inch|inches|\")?", cleaned)
+    if not m:
+        return None
+    w_val = float(m.group(1))
+    h_val = float(m.group(2))
+    unit = m.group(3) or "mm"
+
+    if unit == "cm":
+        w_mm, h_mm = w_val * 10.0, h_val * 10.0
+    elif unit in {"in", "inch", "inches", '"'}:
+        w_mm, h_mm = w_val * MM_PER_INCH, h_val * MM_PER_INCH
+    else:
+        # Heuristic: if both numbers <= 10 and no unit, e.g. "4x6" or "5x7", treat <=8 as inches?
+        # Keep explicit default mm unless <= 10 and user typed standard inch pair like 4x6 / 5x7 / 2x2
+        if m.group(3) is None and max(w_val, h_val) <= 10.0:
+            w_mm, h_mm = w_val * MM_PER_INCH, h_val * MM_PER_INCH
+        else:
+            w_mm, h_mm = w_val, h_val
+
+    if not (12.0 <= w_mm <= 200.0 and 12.0 <= h_mm <= 285.0):
+        return None
+
+    return PhysicalSize(
+        name=f"Custom {w_mm:g}×{h_mm:g} mm",
+        width_mm=round(w_mm, 2),
+        height_mm=round(h_mm, 2),
+        description="Custom photo print size",
     )
 
 

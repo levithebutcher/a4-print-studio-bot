@@ -156,29 +156,54 @@ def max_passport_capacity(photo_size: PhysicalSize, gap_mm: float = 3.5, margin_
     return cols, rows
 
 
+def max_passport_capacity_auto(
+    photo_size: PhysicalSize,
+    gap_mm: float | None = None,
+    margin_mm: float = 10.0,
+) -> tuple[int, int, bool]:
+    """Return (cols, rows, rotated_90) picking whichever orientation packs more copies per A4."""
+    g = gap_mm if gap_mm is not None else (5.0 if max(photo_size.width_mm, photo_size.height_mm) >= 95.0 else 3.5)
+    c_up, r_up = max_passport_capacity(photo_size, gap_mm=g, margin_mm=margin_mm)
+    rot_size = PhysicalSize(
+        name=photo_size.name,
+        width_mm=photo_size.height_mm,
+        height_mm=photo_size.width_mm,
+    )
+    c_rot, r_rot = max_passport_capacity(rot_size, gap_mm=g, margin_mm=margin_mm)
+    if (c_rot * r_rot) > (c_up * r_up):
+        return c_rot, r_rot, True
+    return c_up, r_up, False
+
+
 def compute_passport_grid_layout(
     photo_size: PhysicalSize,
     count: int,
-    gap_mm: float = 3.5,
+    gap_mm: float | None = None,
 ) -> list[PlacedItem]:
-    """Lay out `count` exact-mm passport photos on A4 starting from top safe margin."""
-    pw = photo_size.width_mm
-    ph = photo_size.height_mm
-    cols, rows = max_passport_capacity(photo_size, gap_mm=gap_mm, margin_mm=10.0)
+    """Lay out `count` exact-mm photos centered neatly on A4 (auto-rotating if more fit per sheet)."""
+    g = gap_mm if gap_mm is not None else (5.0 if max(photo_size.width_mm, photo_size.height_mm) >= 95.0 else 3.5)
+    cols, rows, rotated = max_passport_capacity_auto(photo_size, gap_mm=g, margin_mm=10.0)
+    pw = photo_size.height_mm if rotated else photo_size.width_mm
+    ph = photo_size.width_mm if rotated else photo_size.height_mm
+    rot_deg = 90 if rotated else 0
     per_page = cols * rows
-    grid_w = cols * pw + (cols - 1) * gap_mm
-    x_start = (A4_WIDTH_MM - grid_w) / 2.0
-    y_start = 12.0
 
+    count = max(1, count)
     items: list[PlacedItem] = []
-    for idx in range(max(1, count)):
+    for idx in range(count):
         page_idx = idx // per_page
         slot = idx % per_page
+        items_on_page = min(per_page, count - page_idx * per_page)
+        eff_cols = min(cols, items_on_page)
+        grid_w = eff_cols * pw + (eff_cols - 1) * g
+        x_start = (A4_WIDTH_MM - grid_w) / 2.0
+        y_start = 12.0
+
         row = slot // cols
         col = slot % cols
-        x = x_start + col * (pw + gap_mm)
-        y = y_start + row * (ph + gap_mm)
-        items.append(PlacedItem(page_idx, 0, x, y, pw, ph, corner_radius_mm=0.0))
+        x = x_start + col * (pw + g)
+        y = y_start + row * (ph + g)
+        items.append(PlacedItem(page_idx, 0, x, y, pw, ph, corner_radius_mm=0.0, rotate_deg=rot_deg))
     return items
 
 

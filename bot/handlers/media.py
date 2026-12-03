@@ -107,6 +107,8 @@ async def _ingest_images_into_session(
                 passport_bg=session.passport_bg,
                 label=label,
                 zoom_factor=session.photo_zoom,
+                fit_mode=session.photo_fit_mode,
+                custom_print_size_mm=session.custom_print_size_mm,
                 pan_x=session.photo_pan_x,
                 pan_y=session.photo_pan_y,
                 brightness=session.photo_brightness,

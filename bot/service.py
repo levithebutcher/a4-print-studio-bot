@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from bot.config import A4_HEIGHT_MM, A4_WIDTH_MM, CR80_CARD, PASSPORT_SIZES
+from bot.config import A4_HEIGHT_MM, A4_WIDTH_MM, CR80_CARD, PASSPORT_SIZES, PhysicalSize
 from bot.models import (
     CropMode,
     CutGuideStyle,
@@ -17,6 +17,7 @@ from bot.models import (
     IdLayout,
     JobMode,
     PassportBgMode,
+    PhotoFitMode,
     PrintSession,
     ProcessedAsset,
     SignatureInkMode,
@@ -68,6 +69,18 @@ class FormRenderBundle:
     summary_text: str
 
 
+def resolve_passport_size(session: PrintSession) -> PhysicalSize:
+    """Resolve active print photo size from custom_print_size_mm or PASSPORT_SIZES."""
+    if session.custom_print_size_mm is not None:
+        w_mm, h_mm = session.custom_print_size_mm
+        return PhysicalSize(
+            name=f"Custom {w_mm:g}×{h_mm:g} mm",
+            width_mm=w_mm,
+            height_mm=h_mm,
+        )
+    return PASSPORT_SIZES.get(session.passport_size_key, PASSPORT_SIZES["35x45"])
+
+
 def resolve_form_slot(session: PrintSession) -> tuple[str, FormSlotSpec, str]:
     """Resolve the active ExamPreset name, FormSlotSpec, and guidance note."""
     if session.custom_slot_spec_json:
@@ -109,6 +122,8 @@ def process_raw_image_sync(
     label: str = "Card",
     asset_id: str | None = None,
     *,
+    fit_mode: PhotoFitMode = PhotoFitMode.AUTO_FACE,
+    custom_print_size_mm: tuple[float, float] | None = None,
     zoom_factor: float = 1.0,
     pan_x: float = 0.0,
     pan_y: float = 0.0,
@@ -136,11 +151,19 @@ def process_raw_image_sync(
     face_detected = False
 
     if mode == JobMode.PASSPORT_PHOTO:
-        spec = PASSPORT_SIZES.get(passport_size_key, PASSPORT_SIZES["35x45"])
+        if custom_print_size_mm is not None:
+            spec = PhysicalSize(
+                name=f"Custom {custom_print_size_mm[0]:g}×{custom_print_size_mm[1]:g} mm",
+                width_mm=custom_print_size_mm[0],
+                height_mm=custom_print_size_mm[1],
+            )
+        else:
+            spec = PASSPORT_SIZES.get(passport_size_key, PASSPORT_SIZES["35x45"])
         portrait = frame_passport_photo(
             bgr,
             spec,
             bg_mode=passport_bg,
+            fit_mode=fit_mode,
             zoom_factor=zoom_factor,
             pan_x=pan_x,
             pan_y=pan_y,
@@ -170,6 +193,7 @@ def process_raw_image_sync(
                 bgr,
                 bg_mode=passport_bg,
                 target_aspect=target_w / max(1, target_h),
+                fit_mode=fit_mode,
                 zoom_factor=zoom_factor,
                 pan_x=pan_x,
                 pan_y=pan_y,
@@ -262,6 +286,8 @@ def reprocess_existing_asset_sync(
         label=asset.label,
         asset_id=asset.asset_id,
         zoom_factor=zoom_factor if zoom_factor is not None else session.photo_zoom,
+        fit_mode=session.photo_fit_mode,
+        custom_print_size_mm=session.custom_print_size_mm,
         pan_x=pan_x if pan_x is not None else session.photo_pan_x,
         pan_y=pan_y if pan_y is not None else session.photo_pan_y,
         brightness=brightness if brightness is not None else session.photo_brightness,
@@ -285,7 +311,7 @@ def _compute_placed_items(session: PrintSession, assets_bgr: list[np.ndarray], p
     if session.mode == JobMode.BATCH_SHEET:
         return compute_batch_sheet_layout(len(assets_bgr), card_spec=CR80_CARD)
     if session.mode == JobMode.PASSPORT_PHOTO:
-        spec = PASSPORT_SIZES.get(session.passport_size_key, PASSPORT_SIZES["35x45"])
+        spec = resolve_passport_size(session)
         return compute_passport_grid_layout(spec, count=session.passport_count)
     # DOCUMENT mode
     dims = [(img.shape[1], img.shape[0]) for img in assets_bgr]
@@ -297,20 +323,23 @@ def _create_passport_studio_composite(single_bgr: np.ndarray, sheet_png_path: Pa
     sheet_bgr = load_image_exif_clean(sheet_png_path)
     sh, sw = sheet_bgr.shape[:2]
 
-    # Target panel height matching sheet height
-    target_h = max(720, sh)
-    sheet_resized = cv2.resize(
-        sheet_bgr,
-        (round(sw * (target_h / sh)), target_h),
-        interpolation=cv2.INTER_AREA,
-    )
+    target_h = max(760, sh + 90)
+    # Place A4 sheet inside a padded right studio panel so paper edges are crisp & caption never overlaps
+    inner_sh = target_h - 86
+    inner_sw = max(1, round(sw * (inner_sh / sh)))
+    sheet_resized = cv2.resize(sheet_bgr, (inner_sw, inner_sh), interpolation=cv2.INTER_AREA)
+    right_w = inner_sw + 44
+    right_panel = np.full((target_h, right_w, 3), (236, 240, 246), dtype=np.uint8)
+    sx, sy = 22, 60
+    cv2.rectangle(right_panel, (sx - 2, sy - 2), (sx + inner_sw + 1, sy + inner_sh + 1), (165, 175, 190), 2)
+    right_panel[sy : sy + inner_sh, sx : sx + inner_sw] = sheet_resized
 
     # Fit single portrait into left panel with subtle studio padding
-    left_w = max(380, round(target_h * 0.62))
+    left_w = max(400, round(target_h * 0.62))
     panel_bg = np.full((target_h, left_w, 3), (244, 246, 249), dtype=np.uint8)
     ph, pw = single_bgr.shape[:2]
-    max_pw = left_w - 48
-    max_ph = target_h - 110
+    max_pw = left_w - 52
+    max_ph = target_h - 104
     scale = min(max_pw / max(1, pw), max_ph / max(1, ph))
     rw, rh = max(1, round(pw * scale)), max(1, round(ph * scale))
     portrait_res = cv2.resize(
@@ -319,22 +348,20 @@ def _create_passport_studio_composite(single_bgr: np.ndarray, sheet_png_path: Pa
         interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LANCZOS4,
     )
     ox = (left_w - rw) // 2
-    oy = (target_h - rh) // 2 + 12
-    # Subtle drop border around photo
-    cv2.rectangle(panel_bg, (ox - 2, oy - 2), (ox + rw + 1, oy + rh + 1), (185, 192, 202), 2)
+    oy = 60 + (max_ph - rh) // 2
+    cv2.rectangle(panel_bg, (ox - 2, oy - 2), (ox + rw + 1, oy + rh + 1), (165, 175, 190), 2)
     panel_bg[oy : oy + rh, ox : ox + rw] = portrait_res
 
-    # Divider & captions
     divider = np.full((target_h, 6, 3), (210, 216, 224), dtype=np.uint8)
-    combined = np.hstack([panel_bg, divider, sheet_resized])
+    combined = np.hstack([panel_bg, divider, right_panel])
     pil = Image.fromarray(cv2.cvtColor(combined, cv2.COLOR_BGR2RGB))
     draw = ImageDraw.Draw(pil)
     try:
         font = ImageFont.truetype("arialbd.ttf", 22)
     except OSError:
         font = ImageFont.load_default()
-    draw.text((24, 18), "Close-Up Edit Preview", fill=(35, 45, 60), font=font)
-    draw.text((left_w + 26, 18), "A4 Sheet Layout", fill=(35, 45, 60), font=font)
+    draw.text((26, 20), "Close-Up Photo Preview", fill=(35, 45, 60), font=font)
+    draw.text((left_w + 28, 20), "A4 Sheet Layout", fill=(35, 45, 60), font=font)
     pil.save(out_path, format="PNG", compress_level=4)
 
 
@@ -482,9 +509,16 @@ def _build_summary(
         lines.append(f"🪪 <b>ID Card A4 Layout:</b> {layout_names.get(session.id_layout, session.id_layout.value)}")
         lines.append("📏 <b>Exact Size:</b> 85.6 × 54.0 mm (ISO CR80)")
     elif session.mode == JobMode.PASSPORT_PHOTO:
-        spec = PASSPORT_SIZES.get(session.passport_size_key, PASSPORT_SIZES["35x45"])
+        spec = resolve_passport_size(session)
+        fit_names = {
+            PhotoFitMode.AUTO_FACE: "Face Auto",
+            PhotoFitMode.FIT_WHOLE: "Full Photo (No Crop)",
+            PhotoFitMode.FILL_CENTER: "Fill Center",
+        }
         lines.append(f"🖼️ <b>Photo Print Sheet:</b> {session.passport_count}× copies ({spec.name})")
-        lines.append(f"📏 <b>Exact Print Size:</b> {spec.width_mm:g} × {spec.height_mm:g} mm each")
+        lines.append(
+            f"📏 <b>Exact Print Size:</b> {spec.width_mm:g} × {spec.height_mm:g} mm each • <b>Framing:</b> {fit_names.get(session.photo_fit_mode, 'Auto')}"
+        )
         edits: list[str] = []
         if abs(session.photo_zoom - 1.0) >= 0.05:
             edits.append(f"Zoom {session.photo_zoom:.2f}×")

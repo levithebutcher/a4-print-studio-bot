@@ -33,6 +33,7 @@ def test_all_keyboards_valid_callback_lengths(tmp_path) -> None:
     _check_markup_callback_lengths(settings_keyboard(prefs))
     _check_markup_callback_lengths(form_preset_picker_keyboard("ssc"))
     _check_markup_callback_lengths(passport_more_sizes_keyboard("30x40"))
+    _check_markup_callback_lengths(passport_more_sizes_keyboard("30x40", has_custom=True))
 
     for mode in JobMode:
         sess = PrintSession(session_id="test", chat_id=1, workspace_dir=tmp_path, mode=mode)

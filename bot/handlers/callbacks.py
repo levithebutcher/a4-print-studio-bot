@@ -29,12 +29,14 @@ from bot.models import (
     IdLayout,
     JobMode,
     PassportBgMode,
+    PhotoFitMode,
     SignatureInkMode,
 )
 from bot.pdf.extractor import extract_eaadhaar_front_back
-from bot.presets.registry import get_preset_registry, parse_custom_spec
+from bot.pdf.layouts import max_passport_capacity_auto
+from bot.presets.registry import get_preset_registry, parse_custom_print_size_mm, parse_custom_spec
 from bot.privacy import EphemeralSessionManager, secure_wipe_file
-from bot.service import process_raw_image_sync, reprocess_existing_asset_sync
+from bot.service import process_raw_image_sync, reprocess_existing_asset_sync, resolve_passport_size
 from bot.storage import PreferencesStore
 from bot.vision.quality import load_image_exif_clean, save_clean_image
 
@@ -179,7 +181,10 @@ async def cb_passport_more_sizes(
     if action == "open":
         with contextlib.suppress(Exception):
             await call.message.edit_reply_markup(
-                reply_markup=passport_more_sizes_keyboard(session.passport_size_key)
+                reply_markup=passport_more_sizes_keyboard(
+                    session.passport_size_key,
+                    has_custom=session.custom_print_size_mm is not None,
+                )
             )
     else:
         with contextlib.suppress(Exception):
@@ -187,6 +192,88 @@ async def cb_passport_more_sizes(
                 reply_markup=session_editor_keyboard(session, prefs)
             )
     await call.answer()
+
+
+@router.callback_query(F.data.startswith("pp_cust:"))
+async def cb_passport_custom_size(call: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(PrintBotStates.waiting_custom_print_size)
+    await call.answer()
+    await call.message.answer(
+        "✏️ <b>Enter Custom Print Photo Size</b>\n\n"
+        "Examples:\n"
+        "• <code>35x45mm</code>\n"
+        "• <code>3.5x4.5cm</code>\n"
+        "• <code>4x6in</code> or <code>5x7in</code>\n"
+        "• <code>50x70mm</code>"
+    )
+
+
+@router.message(PrintBotStates.waiting_custom_print_size, F.text)
+async def handle_custom_print_size_reply(
+    message: Message,
+    state: FSMContext,
+    session_mgr: EphemeralSessionManager,
+    prefs_store: PreferencesStore,
+) -> None:
+    text = (message.text or "").strip()
+    spec = parse_custom_print_size_mm(text)
+    if spec is None:
+        await message.answer(
+            "⚠️ Could not parse size. Try e.g. <code>35x45mm</code>, <code>4x6in</code>, or <code>3.5x4.5cm</code>."
+        )
+        return
+
+    await state.clear()
+    async with session_mgr.get_lock(message.chat.id):
+        session = session_mgr.get_session(message.chat.id)
+        if session is None or not session.assets:
+            await message.answer("⚠️ Session expired — send your photo again.")
+            return
+        session.custom_print_size_mm = (spec.width_mm, spec.height_mm)
+        cols, rows, _ = max_passport_capacity_auto(spec)
+        max_fit = cols * rows
+        if session.passport_count > max_fit and max_fit <= 4:
+            session.passport_count = max_fit
+        elif max_fit > 4 and session.passport_count < 4:
+            session.passport_count = min(8, max_fit)
+        if min(spec.width_mm, spec.height_mm) >= 90.0 and session.photo_fit_mode == PhotoFitMode.AUTO_FACE:
+            session.photo_fit_mode = PhotoFitMode.FIT_WHOLE
+        session.assets[0] = await asyncio.to_thread(reprocess_existing_asset_sync, session.assets[0], session)
+        session.touch()
+        await send_or_update_preview(
+            bot=message.bot,
+            chat_id=message.chat.id,
+            session=session,
+            prefs_store=prefs_store,
+            reply_to_message=message,
+        )
+
+
+@router.callback_query(F.data.startswith("pfit:"))
+async def cb_photo_fit_mode(
+    call: CallbackQuery,
+    session_mgr: EphemeralSessionManager,
+    prefs_store: PreferencesStore,
+) -> None:
+    async with session_mgr.get_lock(call.message.chat.id):
+        session = session_mgr.get_session(call.message.chat.id)
+        if session is None or not session.assets:
+            await call.answer("Session expired — send a photo again.", show_alert=True)
+            return
+        session.photo_fit_mode = PhotoFitMode(call.data.split(":", 1)[1])
+        session.photo_zoom = 1.0
+        session.photo_pan_x = 0.0
+        session.photo_pan_y = 0.0
+        await call.answer("Updating framing...")
+        session.assets[-1] = await asyncio.to_thread(reprocess_existing_asset_sync, session.assets[-1], session)
+        session.touch()
+        await send_or_update_preview(
+            bot=call.bot,
+            chat_id=call.message.chat.id,
+            session=session,
+            prefs_store=prefs_store,
+            edit_message=call.message,
+        )
 
 
 @router.callback_query(F.data.startswith("pp_"))
@@ -206,6 +293,19 @@ async def cb_passport_controls(
 
         if key == "pp_sz":
             session.passport_size_key = val
+            session.custom_print_size_mm = None
+            spec = resolve_passport_size(session)
+            cols, rows, _ = max_passport_capacity_auto(spec)
+            max_fit = cols * rows
+            if max_fit <= 4 and session.passport_count > max_fit:
+                session.passport_count = max_fit
+            elif max_fit > 4 and session.passport_count <= 2:
+                session.passport_count = min(8, max_fit)
+            if val in {"4x6", "5x7"} and session.photo_fit_mode == PhotoFitMode.AUTO_FACE:
+                session.photo_fit_mode = PhotoFitMode.FIT_WHOLE
+            elif val in {"35x45", "51x51", "25x35", "35x35"} and session.photo_fit_mode == PhotoFitMode.FIT_WHOLE:
+                # Keep user's explicit choice unless coming from large print? Leave as user chose!
+                pass
             updated = await asyncio.to_thread(reprocess_existing_asset_sync, session.assets[0], session)
             session.assets[0] = updated
         elif key == "pp_cnt":

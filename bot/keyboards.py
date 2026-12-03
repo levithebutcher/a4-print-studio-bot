@@ -12,13 +12,14 @@ from bot.models import (
     IdLayout,
     JobMode,
     PassportBgMode,
+    PhotoFitMode,
     PrintSession,
     SignatureInkMode,
     UserPreferences,
 )
-from bot.pdf.layouts import max_passport_capacity
+from bot.pdf.layouts import max_passport_capacity_auto
 from bot.presets.registry import get_preset_registry
-from bot.service import resolve_form_slot
+from bot.service import resolve_form_slot, resolve_passport_size
 
 
 def start_menu_keyboard() -> InlineKeyboardMarkup:
@@ -76,7 +77,7 @@ def form_preset_picker_keyboard(selected_id: str | None = None) -> InlineKeyboar
     return kb.as_markup()
 
 
-def passport_more_sizes_keyboard(current_size: str) -> InlineKeyboardMarkup:
+def passport_more_sizes_keyboard(current_size: str, has_custom: bool = False) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     extras = [
         ("30x40", "30×40 mm (School/EU)"),
@@ -85,10 +86,12 @@ def passport_more_sizes_keyboard(current_size: str) -> InlineKeyboardMarkup:
         ("5x7", "5×7 in (Studio Print)"),
     ]
     for key, label in extras:
-        prefix = "✅ " if current_size == key else ""
+        prefix = "✅ " if (not has_custom and current_size == key) else ""
         kb.button(text=f"{prefix}{label}", callback_data=f"pp_sz:{key}")
+    cust_prefix = "✅ " if has_custom else ""
+    kb.button(text=f"{cust_prefix}✏️ Custom Size (mm/cm/in)", callback_data="pp_cust:ask")
     kb.button(text="⬅️ Back", callback_data="pp_more:back")
-    kb.adjust(2, 2, 1)
+    kb.adjust(2, 2, 1, 1)
     return kb.as_markup()
 
 
@@ -134,21 +137,34 @@ def session_editor_keyboard(session: PrintSession, prefs: UserPreferences) -> In
         kb.button(text="🔐 PIN PDF", callback_data="act:print_pin")
         kb.button(text="📝 Exam Upload", callback_data="act:to_form")
 
-        sz = session.passport_size_key
+        fit = session.photo_fit_mode
+        kb.button(text=("✅ " if fit == PhotoFitMode.AUTO_FACE else "") + "🎯 Face Auto", callback_data="pfit:auto_face")
+        kb.button(text=("✅ " if fit == PhotoFitMode.FIT_WHOLE else "") + "🖼️ Full Photo", callback_data="pfit:fit_whole")
+        kb.button(text=("✅ " if fit == PhotoFitMode.FILL_CENTER else "") + "✂️ Fill Center", callback_data="pfit:fill_center")
+
+        sz = "" if session.custom_print_size_mm else session.passport_size_key
         kb.button(text=("✅ " if sz == "35x45" else "") + "35×45", callback_data="pp_sz:35x45")
         kb.button(text=("✅ " if sz == "51x51" else "") + "51×51", callback_data="pp_sz:51x51")
         kb.button(text=("✅ " if sz == "25x35" else "") + "25×35", callback_data="pp_sz:25x35")
-        kb.button(text=("✅ " if sz == "35x35" else "") + "35×35", callback_data="pp_sz:35x35")
-        kb.button(text="📏 More", callback_data="pp_more:open")
+        kb.button(text=("✅ " if sz == "4x6" else "") + "4×6\"", callback_data="pp_sz:4x6")
+        kb.button(text=("✅ " if session.custom_print_size_mm else "") + "📏 More/Custom", callback_data="pp_more:open")
 
-        spec = PASSPORT_SIZES.get(sz, PASSPORT_SIZES["35x45"])
-        cols, rows_cap = max_passport_capacity(spec)
+        spec = resolve_passport_size(session)
+        cols, rows_cap, _ = max_passport_capacity_auto(spec)
         max_fit = cols * rows_cap
         cnt = session.passport_count
-        counts = [4, 5, 6, 8, 12]
-        for n in counts:
-            kb.button(text=("✅ " if cnt == n else "") + f"{n}×", callback_data=f"pp_cnt:{n}")
-        kb.button(text=("✅ " if cnt == max_fit else "") + f"Max({max_fit})", callback_data=f"pp_cnt:{max_fit}")
+        if max_fit <= 4:
+            counts = sorted(set(c for c in (1, 2, 4) if c <= max_fit))
+            for n in counts:
+                lbl = f"{n}× (Max)" if n == max_fit else f"{n}×"
+                kb.button(text=("✅ " if cnt == n else "") + lbl, callback_data=f"pp_cnt:{n}")
+            cnt_row_len = len(counts)
+        else:
+            counts = [c for c in (4, 5, 6, 8, 12) if c < max_fit]
+            for n in counts:
+                kb.button(text=("✅ " if cnt == n else "") + f"{n}×", callback_data=f"pp_cnt:{n}")
+            kb.button(text=("✅ " if cnt == max_fit else "") + f"Max({max_fit})", callback_data=f"pp_cnt:{max_fit}")
+            cnt_row_len = len(counts) + 1
 
         bg = session.passport_bg
         kb.button(text=("✅ " if bg == PassportBgMode.ORIGINAL else "") + "BG Orig", callback_data="pp_bg:original")
@@ -173,7 +189,7 @@ def session_editor_keyboard(session: PrintSession, prefs: UserPreferences) -> In
         kb.button(text=f"✂️ {_cut_label(cur_cut)}", callback_data="act:cut_cycle")
         kb.button(text="🗑️ Wipe Session", callback_data="act:wipe")
 
-        kb.adjust(3, 5, 6, 4, 6, 5, 2)
+        kb.adjust(3, 3, 5, cnt_row_len, 4, 6, 5, 2)
         return kb.as_markup()
 
     if session.mode == JobMode.FORM_UPLOAD:
@@ -220,6 +236,12 @@ def session_editor_keyboard(session: PrintSession, prefs: UserPreferences) -> In
             kb.button(text="🔄 90°", callback_data="act:rotate")
             row_sizes.append(4)
         else:
+            fit = session.photo_fit_mode
+            kb.button(text=("✅ " if fit == PhotoFitMode.AUTO_FACE else "") + "🎯 Face Auto", callback_data="pfit:auto_face")
+            kb.button(text=("✅ " if fit == PhotoFitMode.FIT_WHOLE else "") + "🖼️ Full Photo", callback_data="pfit:fit_whole")
+            kb.button(text=("✅ " if fit == PhotoFitMode.FILL_CENTER else "") + "✂️ Fill Center", callback_data="pfit:fill_center")
+            row_sizes.append(3)
+
             bg = session.passport_bg
             kb.button(text=("✅ " if bg == PassportBgMode.ORIGINAL else "") + "BG Orig", callback_data="pp_bg:original")
             kb.button(text=("✅ " if bg == PassportBgMode.WHITE else "") + "White", callback_data="pp_bg:white")

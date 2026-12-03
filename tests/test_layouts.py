@@ -6,7 +6,7 @@ import pymupdf
 import numpy as np
 import pytest
 
-from bot.config import A4_HEIGHT_MM, A4_WIDTH_MM, CR80_CARD, PASSPORT_35X45, pt_to_mm
+from bot.config import A4_HEIGHT_MM, A4_WIDTH_MM, CR80_CARD, PASSPORT_35X45, PHOTO_4X6, pt_to_mm
 from bot.models import CutGuideStyle, DocMarginPreset, IdLayout, JobMode
 from bot.pdf.engine import generate_a4_pdf
 from bot.pdf.layouts import (
@@ -83,6 +83,20 @@ def test_batch_sheet_pagination_and_passport_grid() -> None:
     assert all(p.page_index == 0 for p in pp)
     _assert_inside_a4(pp)
     _assert_no_overlap(pp)
+
+    # 4 copies of 35x45 should be horizontally centered on A4 (symmetric left/right margins)
+    pp4 = compute_passport_grid_layout(PASSPORT_35X45, count=4)
+    assert len(pp4) == 4
+    left_margin = pp4[0].x_mm
+    right_margin = A4_WIDTH_MM - (pp4[-1].x_mm + pp4[-1].width_mm)
+    assert left_margin == pytest.approx(right_margin, abs=0.05)
+
+    # 2 copies of 4x6 in should fit on ONE A4 page via automatic 90-degree sheet rotation
+    p4x6 = compute_passport_grid_layout(PHOTO_4X6, count=2)
+    assert len(p4x6) == 2
+    assert all(p.page_index == 0 for p in p4x6)
+    _assert_inside_a4(p4x6)
+    _assert_no_overlap(p4x6)
 
 
 def test_document_fit_preserves_aspect_ratio() -> None:
