@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import logging
+import threading
 from dataclasses import dataclass
 
 import cv2
@@ -14,6 +15,7 @@ from bot.models import PassportBgMode
 logger = logging.getLogger(__name__)
 
 _REMBG_SESSION = None
+_REMBG_LOCK = threading.Lock()
 
 _BG_BGR_MAP: dict[PassportBgMode, tuple[int, int, int]] = {
     PassportBgMode.WHITE: (255, 255, 255),
@@ -125,8 +127,9 @@ def _replace_background_rembg(bgr: np.ndarray, bg_bgr: tuple[int, int, int]) -> 
     try:
         from rembg import new_session, remove
 
-        if _REMBG_SESSION is None:
-            _REMBG_SESSION = new_session("u2net_human_seg")
+        with _REMBG_LOCK:
+            if _REMBG_SESSION is None:
+                _REMBG_SESSION = new_session("u2net_human_seg")
 
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         pil_in = Image.fromarray(rgb)

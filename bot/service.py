@@ -197,6 +197,7 @@ def process_raw_image_sync(
         else:
             target_w_mm, target_h_mm = A4_WIDTH_MM - 20.0, A4_HEIGHT_MM - 20.0
 
+    workspace_dir.mkdir(parents=True, exist_ok=True)
     save_clean_image(out_bgr, processed_path)
     h, w = out_bgr.shape[:2]
     eff_dpi = compute_effective_dpi(w, h, target_w_mm, target_h_mm)

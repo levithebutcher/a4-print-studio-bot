@@ -146,21 +146,22 @@ async def cb_id_layout(
     session_mgr: EphemeralSessionManager,
     prefs_store: PreferencesStore,
 ) -> None:
-    session = session_mgr.get_session(call.message.chat.id)
-    if session is None or not session.assets:
-        await call.answer("Session expired — send a photo again.", show_alert=True)
-        return
+    async with session_mgr.get_lock(call.message.chat.id):
+        session = session_mgr.get_session(call.message.chat.id)
+        if session is None or not session.assets:
+            await call.answer("Session expired — send a photo again.", show_alert=True)
+            return
 
-    layout_val = call.data.split(":", 1)[1]
-    session.id_layout = IdLayout(layout_val)
-    await call.answer("Updating layout...")
-    await send_or_update_preview(
-        bot=call.bot,
-        chat_id=call.message.chat.id,
-        session=session,
-        prefs_store=prefs_store,
-        edit_message=call.message,
-    )
+        layout_val = call.data.split(":", 1)[1]
+        session.id_layout = IdLayout(layout_val)
+        await call.answer("Updating layout...")
+        await send_or_update_preview(
+            bot=call.bot,
+            chat_id=call.message.chat.id,
+            session=session,
+            prefs_store=prefs_store,
+            edit_message=call.message,
+        )
 
 
 @router.callback_query(F.data.startswith("pp_more:"))
@@ -194,38 +195,40 @@ async def cb_passport_controls(
     session_mgr: EphemeralSessionManager,
     prefs_store: PreferencesStore,
 ) -> None:
-    session = session_mgr.get_session(call.message.chat.id)
-    if session is None or not session.assets:
-        await call.answer("Session expired — send a photo again.", show_alert=True)
-        return
+    async with session_mgr.get_lock(call.message.chat.id):
+        session = session_mgr.get_session(call.message.chat.id)
+        if session is None or not session.assets:
+            await call.answer("Session expired — send a photo again.", show_alert=True)
+            return
 
-    key, val = call.data.split(":", 1)
-    await call.answer("Updating studio...")
+        key, val = call.data.split(":", 1)
+        await call.answer("Updating studio...")
 
-    if key == "pp_sz":
-        session.passport_size_key = val
-        updated = await asyncio.to_thread(reprocess_existing_asset_sync, session.assets[0], session)
-        session.assets[0] = updated
-    elif key == "pp_cnt":
-        session.passport_count = int(val)
-    elif key == "pp_bg":
-        bg = PassportBgMode(val)
-        session.passport_bg = bg
-        updated = await asyncio.to_thread(
-            reprocess_existing_asset_sync,
-            session.assets[0],
-            session,
-            passport_bg=bg,
+        if key == "pp_sz":
+            session.passport_size_key = val
+            updated = await asyncio.to_thread(reprocess_existing_asset_sync, session.assets[0], session)
+            session.assets[0] = updated
+        elif key == "pp_cnt":
+            session.passport_count = int(val)
+        elif key == "pp_bg":
+            bg = PassportBgMode(val)
+            session.passport_bg = bg
+            updated = await asyncio.to_thread(
+                reprocess_existing_asset_sync,
+                session.assets[0],
+                session,
+                passport_bg=bg,
+            )
+            session.assets[0] = updated
+
+        session.touch()
+        await send_or_update_preview(
+            bot=call.bot,
+            chat_id=call.message.chat.id,
+            session=session,
+            prefs_store=prefs_store,
+            edit_message=call.message,
         )
-        session.assets[0] = updated
-
-    await send_or_update_preview(
-        bot=call.bot,
-        chat_id=call.message.chat.id,
-        session=session,
-        prefs_store=prefs_store,
-        edit_message=call.message,
-    )
 
 
 @router.callback_query(F.data.startswith("ped:"))
@@ -235,83 +238,86 @@ async def cb_photo_studio_edit(
     session_mgr: EphemeralSessionManager,
     prefs_store: PreferencesStore,
 ) -> None:
-    session = session_mgr.get_session(call.message.chat.id)
-    if session is None or not session.assets:
-        await call.answer("Session expired — send a photo again.", show_alert=True)
-        return
+    async with session_mgr.get_lock(call.message.chat.id):
+        session = session_mgr.get_session(call.message.chat.id)
+        if session is None or not session.assets:
+            await call.answer("Session expired — send a photo again.", show_alert=True)
+            return
 
-    action = call.data.split(":", 1)[1]
-    if action == "strip":
-        if session.photo_name_date:
+        action = call.data.split(":", 1)[1]
+        if action == "strip":
+            if session.photo_name_date:
+                session.photo_name_date = None
+                await call.answer("Cleared Name/Date strip")
+                session.assets[-1] = await asyncio.to_thread(
+                    reprocess_existing_asset_sync,
+                    session.assets[-1],
+                    session,
+                    name_date_strip=None,
+                )
+                session.touch()
+                await send_or_update_preview(
+                    bot=call.bot,
+                    chat_id=call.message.chat.id,
+                    session=session,
+                    prefs_store=prefs_store,
+                    edit_message=call.message,
+                )
+            else:
+                await state.set_state(PrintBotStates.waiting_name_date_text)
+                await state.update_data(preview_msg_id=call.message.message_id)
+                await call.answer()
+                await call.message.answer(
+                    "🗓️ Reply with the <b>Name &amp; Date</b> to print at the bottom of the photo.\n"
+                    "<i>Example:</i> <code>RAHUL SHARMA | 03-12-2026</code>"
+                )
+            return
+
+        if action == "zin":
+            session.photo_zoom = round(min(1.75, session.photo_zoom + 0.15), 2)
+        elif action == "zout":
+            session.photo_zoom = round(max(0.70, session.photo_zoom - 0.15), 2)
+        elif action == "up":
+            session.photo_pan_y = round(max(-0.30, session.photo_pan_y - 0.06), 2)
+        elif action == "down":
+            session.photo_pan_y = round(min(0.30, session.photo_pan_y + 0.06), 2)
+        elif action == "left":
+            session.photo_pan_x = round(max(-0.30, session.photo_pan_x - 0.06), 2)
+        elif action == "right":
+            session.photo_pan_x = round(min(0.30, session.photo_pan_x + 0.06), 2)
+        elif action == "bplus":
+            session.photo_brightness = min(45, session.photo_brightness + 10)
+        elif action == "bminus":
+            session.photo_brightness = max(-45, session.photo_brightness - 10)
+        elif action == "cplus":
+            session.photo_contrast = round(min(1.45, session.photo_contrast + 0.12), 2)
+        elif action == "cminus":
+            session.photo_contrast = round(max(0.70, session.photo_contrast - 0.12), 2)
+        elif action == "reset":
+            session.photo_zoom = 1.0
+            session.photo_pan_x = 0.0
+            session.photo_pan_y = 0.0
+            session.photo_brightness = 0
+            session.photo_contrast = 1.0
             session.photo_name_date = None
-            await call.answer("Cleared Name/Date strip")
-            session.assets[-1] = await asyncio.to_thread(
-                reprocess_existing_asset_sync,
-                session.assets[-1],
-                session,
-                name_date_strip=None,
-            )
-            await send_or_update_preview(
-                bot=call.bot,
-                chat_id=call.message.chat.id,
-                session=session,
-                prefs_store=prefs_store,
-                edit_message=call.message,
-            )
-        else:
-            await state.set_state(PrintBotStates.waiting_name_date_text)
-            await state.update_data(preview_msg_id=call.message.message_id)
-            await call.answer()
-            await call.message.answer(
-                "🗓️ Reply with the <b>Name &amp; Date</b> to print at the bottom of the photo.\n"
-                "<i>Example:</i> <code>RAHUL SHARMA | 03-12-2026</code>"
-            )
-        return
+            session.passport_bg = PassportBgMode.ORIGINAL
 
-    if action == "zin":
-        session.photo_zoom = round(min(1.75, session.photo_zoom + 0.15), 2)
-    elif action == "zout":
-        session.photo_zoom = round(max(0.70, session.photo_zoom - 0.15), 2)
-    elif action == "up":
-        session.photo_pan_y = round(max(-0.30, session.photo_pan_y - 0.06), 2)
-    elif action == "down":
-        session.photo_pan_y = round(min(0.30, session.photo_pan_y + 0.06), 2)
-    elif action == "left":
-        session.photo_pan_x = round(max(-0.30, session.photo_pan_x - 0.06), 2)
-    elif action == "right":
-        session.photo_pan_x = round(min(0.30, session.photo_pan_x + 0.06), 2)
-    elif action == "bplus":
-        session.photo_brightness = min(45, session.photo_brightness + 10)
-    elif action == "bminus":
-        session.photo_brightness = max(-45, session.photo_brightness - 10)
-    elif action == "cplus":
-        session.photo_contrast = round(min(1.45, session.photo_contrast + 0.12), 2)
-    elif action == "cminus":
-        session.photo_contrast = round(max(0.70, session.photo_contrast - 0.12), 2)
-    elif action == "reset":
-        session.photo_zoom = 1.0
-        session.photo_pan_x = 0.0
-        session.photo_pan_y = 0.0
-        session.photo_brightness = 0
-        session.photo_contrast = 1.0
-        session.photo_name_date = None
-        session.passport_bg = PassportBgMode.ORIGINAL
-
-    await call.answer("Updating...")
-    session.assets[-1] = await asyncio.to_thread(
-        reprocess_existing_asset_sync,
-        session.assets[-1],
-        session,
-        passport_bg=session.passport_bg,
-        name_date_strip=session.photo_name_date,
-    )
-    await send_or_update_preview(
-        bot=call.bot,
-        chat_id=call.message.chat.id,
-        session=session,
-        prefs_store=prefs_store,
-        edit_message=call.message,
-    )
+        await call.answer("Updating...")
+        session.assets[-1] = await asyncio.to_thread(
+            reprocess_existing_asset_sync,
+            session.assets[-1],
+            session,
+            passport_bg=session.passport_bg,
+            name_date_strip=session.photo_name_date,
+        )
+        session.touch()
+        await send_or_update_preview(
+            bot=call.bot,
+            chat_id=call.message.chat.id,
+            session=session,
+            prefs_store=prefs_store,
+            edit_message=call.message,
+        )
 
 
 @router.message(PrintBotStates.waiting_name_date_text, F.text)
@@ -323,25 +329,27 @@ async def handle_name_date_reply(
 ) -> None:
     text = (message.text or "").strip()
     await state.clear()
-    session = session_mgr.get_session(message.chat.id)
-    if session is None or not session.assets:
-        await message.answer("⚠️ Session expired — send your photo again.")
-        return
+    async with session_mgr.get_lock(message.chat.id):
+        session = session_mgr.get_session(message.chat.id)
+        if session is None or not session.assets:
+            await message.answer("⚠️ Session expired — send your photo again.")
+            return
 
-    session.photo_name_date = text[:48]
-    session.assets[-1] = await asyncio.to_thread(
-        reprocess_existing_asset_sync,
-        session.assets[-1],
-        session,
-        name_date_strip=session.photo_name_date,
-    )
-    await send_or_update_preview(
-        bot=message.bot,
-        chat_id=message.chat.id,
-        session=session,
-        prefs_store=prefs_store,
-        reply_to_message=message,
-    )
+        session.photo_name_date = text[:48]
+        session.assets[-1] = await asyncio.to_thread(
+            reprocess_existing_asset_sync,
+            session.assets[-1],
+            session,
+            name_date_strip=session.photo_name_date,
+        )
+        session.touch()
+        await send_or_update_preview(
+            bot=message.bot,
+            chat_id=message.chat.id,
+            session=session,
+            prefs_store=prefs_store,
+            reply_to_message=message,
+        )
 
 
 @router.callback_query(F.data.startswith("fm_"))
@@ -352,120 +360,124 @@ async def cb_form_upload_controls(
     prefs_store: PreferencesStore,
 ) -> None:
     chat_id = call.message.chat.id
-    session = session_mgr.get_or_create_session(chat_id, default_mode=JobMode.FORM_UPLOAD)
-    prefix, val = call.data.split(":", 1)
-    prefs = await prefs_store.get(chat_id)
+    async with session_mgr.get_lock(chat_id):
+        session = session_mgr.get_or_create_session(chat_id, default_mode=JobMode.FORM_UPLOAD)
+        prefix, val = call.data.split(":", 1)
+        prefs = await prefs_store.get(chat_id)
 
-    if prefix == "fm_pick":
-        if val == "open":
-            with contextlib.suppress(Exception):
-                await call.message.edit_reply_markup(
-                    reply_markup=form_preset_picker_keyboard(session.form_preset_id)
-                )
-            await call.answer()
-        else:
-            if session.assets:
+        if prefix == "fm_pick":
+            if val == "open":
                 with contextlib.suppress(Exception):
                     await call.message.edit_reply_markup(
-                        reply_markup=session_editor_keyboard(session, prefs)
+                        reply_markup=form_preset_picker_keyboard(session.form_preset_id)
                     )
+                await call.answer()
             else:
-                with contextlib.suppress(Exception):
-                    await call.message.delete()
+                if session.assets:
+                    with contextlib.suppress(Exception):
+                        await call.message.edit_reply_markup(
+                            reply_markup=session_editor_keyboard(session, prefs)
+                        )
+                else:
+                    with contextlib.suppress(Exception):
+                        await call.message.delete()
+                await call.answer()
+            return
+
+        if prefix == "fm_cust":
+            await state.set_state(PrintBotStates.waiting_custom_form_spec)
             await call.answer()
-        return
-
-    if prefix == "fm_cust":
-        await state.set_state(PrintBotStates.waiting_custom_form_spec)
-        await call.answer()
-        await call.message.answer(
-            "✏️ <b>Enter Custom Dimensions &amp; KB Limit</b>\n\n"
-            "Examples:\n"
-            "• <code>200x230 20-50kb</code>\n"
-            "• <code>140x60 10-20kb jpg</code>\n"
-            "• <code>3.5x4.5cm 50kb 200dpi</code>\n"
-            "• <code>600x600 100kb png</code>"
-        )
-        return
-
-    if prefix == "fm_srch":
-        await state.set_state(PrintBotStates.waiting_preset_search)
-        await call.answer()
-        await call.message.answer("🔍 Type the exam or portal name (e.g. <code>ssc</code>, <code>neet</code>, <code>pan</code>, <code>upsc</code>, <code>ibps</code>):")
-        return
-
-    if prefix == "fm_pre":
-        session.mode = JobMode.FORM_UPLOAD
-        session.form_preset_id = val
-        session.custom_slot_spec_json = None
-        reg = get_preset_registry()
-        preset = reg.get(val)
-        if preset and session.form_slot_key not in preset.slots:
-            session.form_slot_key = next(iter(preset.slots.keys()))
-        if not session.assets:
-            await call.answer(f"Selected {preset.short_name if preset else val}")
             await call.message.answer(
-                f"✅ Selected <b>{preset.name if preset else val}</b>.\n"
-                "Now send your <b>photo or signature</b>!"
+                "✏️ <b>Enter Custom Dimensions &amp; KB Limit</b>\n\n"
+                "Examples:\n"
+                "• <code>200x230 20-50kb</code>\n"
+                "• <code>140x60 10-20kb jpg</code>\n"
+                "• <code>3.5x4.5cm 50kb 200dpi</code>\n"
+                "• <code>600x600 100kb png</code>"
             )
             return
-        await call.answer(f"Switched to {preset.short_name if preset else val}")
-        session.assets[-1] = await asyncio.to_thread(reprocess_existing_asset_sync, session.assets[-1], session)
-        await send_or_update_preview(
-            bot=call.bot,
-            chat_id=chat_id,
-            session=session,
-            prefs_store=prefs_store,
-            edit_message=call.message,
-        )
-        return
 
-    if not session.assets:
-        await call.answer("Send a photo or signature first.", show_alert=True)
-        return
+        if prefix == "fm_srch":
+            await state.set_state(PrintBotStates.waiting_preset_search)
+            await call.answer()
+            await call.message.answer("🔍 Type the exam or portal name (e.g. <code>ssc</code>, <code>neet</code>, <code>pan</code>, <code>upsc</code>, <code>ibps</code>):")
+            return
 
-    if prefix == "fm_slot":
-        session.form_slot_key = val
-        await call.answer(f"Switched to {val}")
-        session.assets[-1] = await asyncio.to_thread(reprocess_existing_asset_sync, session.assets[-1], session)
-        await send_or_update_preview(
-            bot=call.bot,
-            chat_id=chat_id,
-            session=session,
-            prefs_store=prefs_store,
-            edit_message=call.message,
-        )
-        return
+        if prefix == "fm_pre":
+            session.mode = JobMode.FORM_UPLOAD
+            session.form_preset_id = val
+            session.custom_slot_spec_json = None
+            reg = get_preset_registry()
+            preset = reg.get(val)
+            if preset and session.form_slot_key not in preset.slots:
+                session.form_slot_key = next(iter(preset.slots.keys()))
+            if not session.assets:
+                await call.answer(f"Selected {preset.short_name if preset else val}")
+                await call.message.answer(
+                    f"✅ Selected <b>{preset.name if preset else val}</b>.\n"
+                    "Now send your <b>photo or signature</b>!"
+                )
+                return
+            await call.answer(f"Switched to {preset.short_name if preset else val}")
+            session.assets[-1] = await asyncio.to_thread(reprocess_existing_asset_sync, session.assets[-1], session)
+            session.touch()
+            await send_or_update_preview(
+                bot=call.bot,
+                chat_id=chat_id,
+                session=session,
+                prefs_store=prefs_store,
+                edit_message=call.message,
+            )
+            return
 
-    if prefix == "fm_ink":
-        ink = SignatureInkMode(val)
-        session.signature_ink_mode = ink
-        await call.answer(f"Ink: {ink.value.replace('_', ' ')}")
-        session.assets[-1] = await asyncio.to_thread(
-            reprocess_existing_asset_sync,
-            session.assets[-1],
-            session,
-            ink_mode=ink,
-        )
-        await send_or_update_preview(
-            bot=call.bot,
-            chat_id=chat_id,
-            session=session,
-            prefs_store=prefs_store,
-            edit_message=call.message,
-        )
-        return
+        if not session.assets:
+            await call.answer("Send a photo or signature first.", show_alert=True)
+            return
 
-    if prefix == "fm_exp":
-        await call.answer("Generating exact-KB upload file...")
-        with contextlib.suppress(Exception):
-            await call.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
-        await export_and_send_form_file(
-            bot=call.bot,
-            chat_id=chat_id,
-            session=session,
-            prefs_store=prefs_store,
-        )
+        if prefix == "fm_slot":
+            session.form_slot_key = val
+            await call.answer(f"Switched to {val}")
+            session.assets[-1] = await asyncio.to_thread(reprocess_existing_asset_sync, session.assets[-1], session)
+            session.touch()
+            await send_or_update_preview(
+                bot=call.bot,
+                chat_id=chat_id,
+                session=session,
+                prefs_store=prefs_store,
+                edit_message=call.message,
+            )
+            return
+
+        if prefix == "fm_ink":
+            ink = SignatureInkMode(val)
+            session.signature_ink_mode = ink
+            await call.answer(f"Ink: {ink.value.replace('_', ' ')}")
+            session.assets[-1] = await asyncio.to_thread(
+                reprocess_existing_asset_sync,
+                session.assets[-1],
+                session,
+                ink_mode=ink,
+            )
+            session.touch()
+            await send_or_update_preview(
+                bot=call.bot,
+                chat_id=chat_id,
+                session=session,
+                prefs_store=prefs_store,
+                edit_message=call.message,
+            )
+            return
+
+        if prefix == "fm_exp":
+            await call.answer("Generating exact-KB upload file...")
+            with contextlib.suppress(Exception):
+                await call.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
+            await export_and_send_form_file(
+                bot=call.bot,
+                chat_id=chat_id,
+                session=session,
+                prefs_store=prefs_store,
+            )
 
 
 @router.message(PrintBotStates.waiting_custom_form_spec, F.text)
@@ -605,122 +617,124 @@ async def cb_actions(
     chat_id = call.message.chat.id
     action = call.data.split(":", 1)[1]
 
-    if action == "wipe":
-        await state.clear()
+    async with session_mgr.get_lock(chat_id):
+        if action == "wipe":
+            await state.clear()
+            session = session_mgr.get_session(chat_id)
+            if session is not None:
+                for mid in session.preview_message_ids:
+                    with contextlib.suppress(Exception):
+                        await call.bot.delete_message(chat_id=chat_id, message_id=mid)
+            session_mgr.clear_session(chat_id)
+            await call.answer("All temporary files wiped!", show_alert=False)
+            await call.message.answer("🔒 Session cleared and temporary document files securely wiped.")
+            return
+
         session = session_mgr.get_session(chat_id)
-        if session is not None:
-            for mid in session.preview_message_ids:
-                with contextlib.suppress(Exception):
-                    await call.bot.delete_message(chat_id=chat_id, message_id=mid)
-        session_mgr.clear_session(chat_id)
-        await call.answer("All temporary files wiped!", show_alert=False)
-        await call.message.answer("🔒 Session cleared and temporary document files securely wiped.")
-        return
+        if session is None or not session.assets:
+            await call.answer("Session expired — send a photo again.", show_alert=True)
+            return
 
-    session = session_mgr.get_session(chat_id)
-    if session is None or not session.assets:
-        await call.answer("Session expired — send a photo again.", show_alert=True)
-        return
+        if action == "print":
+            await call.answer("Generating calibrated A4 PDF...")
+            with contextlib.suppress(Exception):
+                await call.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
+            await export_and_send_print_files(
+                bot=call.bot,
+                chat_id=chat_id,
+                session=session,
+                prefs_store=prefs_store,
+                session_mgr=session_mgr,
+            )
+            return
 
-    if action == "print":
-        await call.answer("Generating calibrated A4 PDF...")
-        with contextlib.suppress(Exception):
-            await call.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
-        await export_and_send_print_files(
+        if action == "print_pin":
+            await state.set_state(PrintBotStates.waiting_output_pin)
+            await call.answer()
+            await call.message.answer("🔐 Reply with a 4–12 character PIN/password to lock your output PDF:")
+            return
+
+        if action == "to_form":
+            session.mode = JobMode.FORM_UPLOAD
+            session.form_slot_key = "photo"
+            await call.answer("Switched to Exam / Form Upload mode")
+            session.assets[-1] = await asyncio.to_thread(
+                reprocess_existing_asset_sync,
+                session.assets[-1],
+                session,
+            )
+        elif action == "to_sheet":
+            session.mode = JobMode.PASSPORT_PHOTO
+            await call.answer("Switched to A4 Print Sheet mode")
+            session.assets[-1] = await asyncio.to_thread(
+                reprocess_existing_asset_sync,
+                session.assets[-1],
+                session,
+            )
+        elif action == "add_back":
+            await state.set_state(PrintBotStates.waiting_back_side)
+            await call.answer()
+            await call.message.answer("📸 Send the <b>Back Side</b> photo of your card now.")
+            return
+        elif action == "swap" and len(session.assets) >= 2:
+            session.assets[0], session.assets[1] = session.assets[1], session.assets[0]
+            await call.answer("Swapped Front & Back")
+        elif action == "rotate":
+            target = session.active_asset
+            if target is not None:
+                new_rot = (target.rotation_deg + 90) % 360
+                updated = await asyncio.to_thread(
+                    reprocess_existing_asset_sync,
+                    target,
+                    session,
+                    rotation_deg=new_rot,
+                )
+                session.assets[-1] = updated
+            await call.answer("Rotated 90°")
+        elif action == "toggle_crop":
+            target = session.active_asset
+            if target is not None:
+                next_crop = (
+                    CropMode.SMART_FIT
+                    if target.crop_mode == CropMode.AUTO_PERSPECTIVE
+                    else CropMode.AUTO_PERSPECTIVE
+                )
+                updated = await asyncio.to_thread(
+                    reprocess_existing_asset_sync,
+                    target,
+                    session,
+                    crop_mode=next_crop,
+                )
+                session.assets[-1] = updated
+            await call.answer("Switched crop mode")
+        elif action == "enh_cycle":
+            cur = session.active_asset.enhance_mode if session.active_asset else EnhancementMode.AUTO
+            next_enh = _ENHANCE_CYCLE[(_ENHANCE_CYCLE.index(cur) + 1) % len(_ENHANCE_CYCLE)]
+            session.enhance_override = next_enh
+            new_assets = []
+            for asset in session.assets:
+                new_assets.append(
+                    await asyncio.to_thread(reprocess_existing_asset_sync, asset, session, enhance_mode=next_enh)
+                )
+            session.assets = new_assets
+            await call.answer(f"Enhance: {next_enh.value}")
+        elif action == "cut_cycle":
+            prefs = await prefs_store.get(chat_id)
+            cur = session.cut_guides_override or prefs.cut_guides
+            session.cut_guides_override = _CUT_CYCLE[(_CUT_CYCLE.index(cur) + 1) % len(_CUT_CYCLE)]
+            await call.answer(f"Cut guides: {session.cut_guides_override.value}")
+        else:
+            await call.answer()
+            return
+
+        session.touch()
+        await send_or_update_preview(
             bot=call.bot,
             chat_id=chat_id,
             session=session,
             prefs_store=prefs_store,
-            session_mgr=session_mgr,
+            edit_message=call.message,
         )
-        return
-
-    if action == "print_pin":
-        await state.set_state(PrintBotStates.waiting_output_pin)
-        await call.answer()
-        await call.message.answer("🔐 Reply with a 4–12 character PIN/password to lock your output PDF:")
-        return
-
-    if action == "to_form":
-        session.mode = JobMode.FORM_UPLOAD
-        session.form_slot_key = "photo"
-        await call.answer("Switched to Exam / Form Upload mode")
-        session.assets[-1] = await asyncio.to_thread(
-            reprocess_existing_asset_sync,
-            session.assets[-1],
-            session,
-        )
-    elif action == "to_sheet":
-        session.mode = JobMode.PASSPORT_PHOTO
-        await call.answer("Switched to A4 Print Sheet mode")
-        session.assets[-1] = await asyncio.to_thread(
-            reprocess_existing_asset_sync,
-            session.assets[-1],
-            session,
-        )
-    elif action == "add_back":
-        await state.set_state(PrintBotStates.waiting_back_side)
-        await call.answer()
-        await call.message.answer("📸 Send the <b>Back Side</b> photo of your card now.")
-        return
-    elif action == "swap" and len(session.assets) >= 2:
-        session.assets[0], session.assets[1] = session.assets[1], session.assets[0]
-        await call.answer("Swapped Front & Back")
-    elif action == "rotate":
-        target = session.active_asset
-        if target is not None:
-            new_rot = (target.rotation_deg + 90) % 360
-            updated = await asyncio.to_thread(
-                reprocess_existing_asset_sync,
-                target,
-                session,
-                rotation_deg=new_rot,
-            )
-            session.assets[-1] = updated
-        await call.answer("Rotated 90°")
-    elif action == "toggle_crop":
-        target = session.active_asset
-        if target is not None:
-            next_crop = (
-                CropMode.SMART_FIT
-                if target.crop_mode == CropMode.AUTO_PERSPECTIVE
-                else CropMode.AUTO_PERSPECTIVE
-            )
-            updated = await asyncio.to_thread(
-                reprocess_existing_asset_sync,
-                target,
-                session,
-                crop_mode=next_crop,
-            )
-            session.assets[-1] = updated
-        await call.answer("Switched crop mode")
-    elif action == "enh_cycle":
-        cur = session.active_asset.enhance_mode if session.active_asset else EnhancementMode.AUTO
-        next_enh = _ENHANCE_CYCLE[(_ENHANCE_CYCLE.index(cur) + 1) % len(_ENHANCE_CYCLE)]
-        session.enhance_override = next_enh
-        new_assets = []
-        for asset in session.assets:
-            new_assets.append(
-                await asyncio.to_thread(reprocess_existing_asset_sync, asset, session, enhance_mode=next_enh)
-            )
-        session.assets = new_assets
-        await call.answer(f"Enhance: {next_enh.value}")
-    elif action == "cut_cycle":
-        prefs = await prefs_store.get(chat_id)
-        cur = session.cut_guides_override or prefs.cut_guides
-        session.cut_guides_override = _CUT_CYCLE[(_CUT_CYCLE.index(cur) + 1) % len(_CUT_CYCLE)]
-        await call.answer(f"Cut guides: {session.cut_guides_override.value}")
-    else:
-        await call.answer()
-        return
-
-    await send_or_update_preview(
-        bot=call.bot,
-        chat_id=chat_id,
-        session=session,
-        prefs_store=prefs_store,
-        edit_message=call.message,
-    )
 
 
 @router.message(PrintBotStates.waiting_output_pin, F.text)
