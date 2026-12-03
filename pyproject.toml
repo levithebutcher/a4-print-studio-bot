@@ -1,0 +1,30 @@
+[project]
+name = "a4-print-bot"
+version = "1.0.0"
+description = "Privacy-first Telegram bot for converting ID card photos, passport photos, and documents into exact real-world size print-ready A4 PDFs."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "aiogram>=3.20.0",
+    "aiosqlite>=0.20.0",
+    "numpy>=2.0.0",
+    "onnxruntime>=1.20.0",
+    "opencv-python-headless>=4.10.0",
+    "pillow>=11.0.0",
+    "pydantic-settings>=2.6.0",
+    "pymupdf>=1.25.0",
+    "rembg>=2.0.60",
+    "reportlab>=4.2.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -1,0 +1,400 @@
+{
+  "version": "2026.12",
+  "updated_at": "2026-12-03",
+  "presets": [
+    {
+      "id": "upsc",
+      "name": "UPSC (IAS / CDS / NDA / CAPF)",
+      "short_name": "UPSC",
+      "category": "exam",
+      "tags": ["upsc", "ias", "ips", "ifs", "cds", "nda", "capf", "ese", "otr"],
+      "last_verified": "2026-12",
+      "notes": "Plain white/light background; face must occupy ~3/4 of frame.",
+      "slots": {
+        "photo": {
+          "label": "Passport Photo",
+          "width_px": 500,
+          "height_px": 500,
+          "min_kb": 20,
+          "max_kb": 300,
+          "format": "JPEG",
+          "dpi": 200,
+          "allow_name_date_strip": true,
+          "hint": "Square (350×350 to 1000×1000 px), 20–300 KB JPG"
+        },
+        "signature": {
+          "label": "Signature",
+          "width_px": 500,
+          "height_px": 250,
+          "min_kb": 20,
+          "max_kb": 300,
+          "format": "JPEG",
+          "dpi": 200,
+          "hint": "Black ink on white paper, 20–300 KB JPG"
+        }
+      }
+    },
+    {
+      "id": "ssc",
+      "name": "SSC (CGL / CHSL / MTS / GD / JE)",
+      "short_name": "SSC",
+      "category": "exam",
+      "tags": ["ssc", "cgl", "chsl", "mts", "gd", "stenographer", "cpo", "je"],
+      "last_verified": "2026-12",
+      "notes": "3.5 × 4.5 cm; clear front face without cap or spectacles; plain light background.",
+      "slots": {
+        "photo": {
+          "label": "Passport Photo",
+          "width_px": 350,
+          "height_px": 450,
+          "min_kb": 20,
+          "max_kb": 50,
+          "format": "JPEG",
+          "dpi": 254,
+          "allow_name_date_strip": true,
+          "hint": "3.5×4.5 cm (350×450 px), 20–50 KB JPG"
+        },
+        "signature": {
+          "label": "Signature",
+          "width_px": 400,
+          "height_px": 200,
+          "min_kb": 10,
+          "max_kb": 20,
+          "format": "JPEG",
+          "dpi": 254,
+          "hint": "4.0×2.0 cm (400×200 px), 10–20 KB JPG"
+        }
+      }
+    },
+    {
+      "id": "ibps_sbi",
+      "name": "IBPS / SBI / RBI Banking",
+      "short_name": "IBPS / SBI",
+      "category": "exam",
+      "tags": ["ibps", "sbi", "rbi", "po", "clerk", "rrb bank", "bank", "so"],
+      "last_verified": "2026-12",
+      "notes": "Strict dimensions at 200 DPI; black ink on white paper for signature and declaration.",
+      "slots": {
+        "photo": {
+          "label": "Passport Photo",
+          "width_px": 200,
+          "height_px": 230,
+          "min_kb": 20,
+          "max_kb": 50,
+          "format": "JPEG",
+          "dpi": 200,
+          "allow_name_date_strip": false,
+          "hint": "200×230 px, 20–50 KB JPG, 200 DPI"
+        },
+        "signature": {
+          "label": "Signature",
+          "width_px": 140,
+          "height_px": 60,
+          "min_kb": 10,
+          "max_kb": 20,
+          "format": "JPEG",
+          "dpi": 200,
+          "hint": "140×60 px, 10–20 KB JPG, black ink"
+        },
+        "thumb": {
+          "label": "Left Thumb Impression",
+          "width_px": 240,
+          "height_px": 240,
+          "min_kb": 20,
+          "max_kb": 50,
+          "format": "JPEG",
+          "dpi": 200,
+          "hint": "240×240 px (3×3 cm), 20–50 KB JPG"
+        },
+        "declaration": {
+          "label": "Handwritten Declaration",
+          "width_px": 800,
+          "height_px": 400,
+          "min_kb": 50,
+          "max_kb": 100,
+          "format": "JPEG",
+          "dpi": 200,
+          "hint": "800×400 px (10×5 cm), 50–100 KB JPG"
+        }
+      }
+    },
+    {
+      "id": "nta_neet_jee",
+      "name": "NTA (NEET / JEE Main / CUET / NET)",
+      "short_name": "NEET / JEE",
+      "category": "exam",
+      "tags": ["nta", "neet", "jee", "cuet", "ugc net", "net", "icar", "nchm"],
+      "last_verified": "2026-12",
+      "notes": "White background with 80% face visibility (ears visible). Optional Name & Date strip supported.",
+      "slots": {
+        "photo": {
+          "label": "Passport Photo",
+          "width_px": 350,
+          "height_px": 450,
+          "min_kb": 10,
+          "max_kb": 200,
+          "format": "JPEG",
+          "dpi": 200,
+          "allow_name_date_strip": true,
+          "hint": "3.5×4.5 cm (350×450 px), 10–200 KB JPG"
+        },
+        "signature": {
+          "label": "Signature",
+          "width_px": 350,
+          "height_px": 150,
+          "min_kb": 4,
+          "max_kb": 30,
+          "format": "JPEG",
+          "dpi": 200,
+          "hint": "White paper, 4–30 KB JPG"
+        },
+        "postcard": {
+          "label": "Postcard Photo (4×6 in)",
+          "width_px": 600,
+          "height_px": 900,
+          "min_kb": 10,
+          "max_kb": 200,
+          "format": "JPEG",
+          "dpi": 150,
+          "allow_name_date_strip": true,
+          "hint": "4×6 inch (600×900 px), 10–200 KB JPG"
+        },
+        "thumb": {
+          "label": "Thumb / Finger Impression",
+          "width_px": 350,
+          "height_px": 200,
+          "min_kb": 10,
+          "max_kb": 200,
+          "format": "JPEG",
+          "dpi": 200,
+          "hint": "10–200 KB JPG on white paper"
+        }
+      }
+    },
+    {
+      "id": "rrb_railway",
+      "name": "RRB Railway (NTPC / Group D / ALP / JE)",
+      "short_name": "RRB Railway",
+      "category": "exam",
+      "tags": ["rrb", "railway", "ntpc", "group d", "alp", "rpf", "technician"],
+      "last_verified": "2026-12",
+      "notes": "Plain white background only; 35×45 mm photo and 50×20 mm signature.",
+      "slots": {
+        "photo": {
+          "label": "Passport Photo",
+          "width_px": 350,
+          "height_px": 450,
+          "min_kb": 30,
+          "max_kb": 70,
+          "format": "JPEG",
+          "dpi": 254,
+          "allow_name_date_strip": true,
+          "hint": "35×45 mm (350×450 px), 30–70 KB JPG"
+        },
+        "signature": {
+          "label": "Signature",
+          "width_px": 400,
+          "height_px": 160,
+          "min_kb": 30,
+          "max_kb": 70,
+          "format": "JPEG",
+          "dpi": 200,
+          "hint": "50×20 mm (400×160 px), 30–70 KB JPG"
+        }
+      }
+    },
+    {
+      "id": "gate_jam",
+      "name": "GATE / JAM",
+      "short_name": "GATE / JAM",
+      "category": "exam",
+      "tags": ["gate", "jam", "iit", "mtech"],
+      "last_verified": "2026-12",
+      "notes": "3:4 portrait aspect ratio on plain white background; signature in 2×7 cm box.",
+      "slots": {
+        "photo": {
+          "label": "Passport Photo",
+          "width_px": 480,
+          "height_px": 640,
+          "min_kb": 20,
+          "max_kb": 500,
+          "format": "JPEG",
+          "dpi": 300,
+          "allow_name_date_strip": false,
+          "hint": "480×640 px (3:4), 20–500 KB JPG"
+        },
+        "signature": {
+          "label": "Signature",
+          "width_px": 560,
+          "height_px": 160,
+          "min_kb": 10,
+          "max_kb": 200,
+          "format": "JPEG",
+          "dpi": 200,
+          "hint": "560×160 px (2×7 cm), 10–200 KB JPG"
+        }
+      }
+    },
+    {
+      "id": "state_psc",
+      "name": "State PSC / Police / Agniveer",
+      "short_name": "State PSC / Police",
+      "category": "exam",
+      "tags": ["psc", "uppsc", "bpsc", "mpsc", "rpsc", "wbcs", "police", "agniveer", "army", "navy", "airforce", "tet", "ctet"],
+      "last_verified": "2026-12",
+      "notes": "Standard state commission & defence portal size (3.5×4.5 cm @ 200 DPI).",
+      "slots": {
+        "photo": {
+          "label": "Passport Photo",
+          "width_px": 276,
+          "height_px": 354,
+          "min_kb": 20,
+          "max_kb": 50,
+          "format": "JPEG",
+          "dpi": 200,
+          "allow_name_date_strip": true,
+          "hint": "3.5×4.5 cm @ 200 DPI (276×354 px), 20–50 KB JPG"
+        },
+        "signature": {
+          "label": "Signature",
+          "width_px": 276,
+          "height_px": 118,
+          "min_kb": 10,
+          "max_kb": 20,
+          "format": "JPEG",
+          "dpi": 200,
+          "hint": "3.5×1.5 cm @ 200 DPI (276×118 px), 10–20 KB JPG"
+        }
+      }
+    },
+    {
+      "id": "pan_nsdl",
+      "name": "PAN Card — NSDL / Protean",
+      "short_name": "PAN NSDL",
+      "category": "govt_form",
+      "tags": ["pan", "nsdl", "protean", "tin", "new pan", "pan correction"],
+      "last_verified": "2026-12",
+      "notes": "NSDL Protean strict 200 DPI rules: Photo 3.5×2.5 cm <= 50 KB, Signature 2×4.5 cm <= 50 KB.",
+      "slots": {
+        "photo": {
+          "label": "PAN Photo",
+          "width_px": 197,
+          "height_px": 276,
+          "min_kb": 5,
+          "max_kb": 50,
+          "format": "JPEG",
+          "dpi": 200,
+          "allow_name_date_strip": false,
+          "hint": "2.5×3.5 cm @ 200 DPI (197×276 px), ≤ 50 KB JPG"
+        },
+        "signature": {
+          "label": "PAN Signature",
+          "width_px": 354,
+          "height_px": 157,
+          "min_kb": 5,
+          "max_kb": 50,
+          "format": "JPEG",
+          "dpi": 200,
+          "hint": "4.5×2.0 cm @ 200 DPI (354×157 px), ≤ 50 KB JPG"
+        }
+      }
+    },
+    {
+      "id": "pan_utiitsl",
+      "name": "PAN Card — UTIITSL",
+      "short_name": "PAN UTIITSL",
+      "category": "govt_form",
+      "tags": ["uti", "utiitsl", "pan uti", "pan"],
+      "last_verified": "2026-12",
+      "notes": "UTIITSL strict 300/600 DPI rules: Photo 213×213 px <= 30 KB, Signature <= 60 KB.",
+      "slots": {
+        "photo": {
+          "label": "UTIITSL Photo",
+          "width_px": 213,
+          "height_px": 213,
+          "min_kb": 5,
+          "max_kb": 30,
+          "format": "JPEG",
+          "dpi": 300,
+          "allow_name_date_strip": false,
+          "hint": "213×213 px @ 300 DPI, ≤ 30 KB JPG"
+        },
+        "signature": {
+          "label": "UTIITSL Signature",
+          "width_px": 600,
+          "height_px": 300,
+          "min_kb": 5,
+          "max_kb": 60,
+          "format": "JPEG",
+          "dpi": 300,
+          "hint": "600×300 px @ 300 DPI, ≤ 60 KB JPG"
+        }
+      }
+    },
+    {
+      "id": "passport_seva",
+      "name": "Passport Seva / US & EU Visa",
+      "short_name": "Passport / Visa",
+      "category": "govt_form",
+      "tags": ["passport", "visa", "oci", "us visa", "schengen", "uk visa", "frro"],
+      "last_verified": "2026-12",
+      "notes": "Plain white background; 2×2 inch (600×600 px) for US/OCI or 35×45 mm (413×531 px) for EU/India.",
+      "slots": {
+        "photo": {
+          "label": "Digital Photo (35×45 mm @ 300 DPI)",
+          "width_px": 413,
+          "height_px": 531,
+          "min_kb": 20,
+          "max_kb": 200,
+          "format": "JPEG",
+          "dpi": 300,
+          "allow_name_date_strip": false,
+          "hint": "413×531 px (35×45 mm @ 300 DPI), 20–200 KB JPG"
+        },
+        "photo_square": {
+          "label": "US / OCI Square (2×2 in @ 300 DPI)",
+          "width_px": 600,
+          "height_px": 600,
+          "min_kb": 20,
+          "max_kb": 240,
+          "format": "JPEG",
+          "dpi": 300,
+          "allow_name_date_strip": false,
+          "hint": "600×600 px (2×2 in @ 300 DPI), 20–240 KB JPG"
+        }
+      }
+    },
+    {
+      "id": "parivahan_epfo",
+      "name": "Parivahan (DL) / EPFO / Scholarship",
+      "short_name": "Parivahan / Scholarship",
+      "category": "govt_form",
+      "tags": ["parivahan", "sarathi", "dl", "driving", "epfo", "scholarship", "nsp", "voter", "nvsp"],
+      "last_verified": "2026-12",
+      "notes": "Compatible with Sarathi Parivahan, NSP, Voter portal, and most state e-governance portals.",
+      "slots": {
+        "photo": {
+          "label": "Portal Photo",
+          "width_px": 200,
+          "height_px": 250,
+          "min_kb": 10,
+          "max_kb": 50,
+          "format": "JPEG",
+          "dpi": 200,
+          "allow_name_date_strip": false,
+          "hint": "200×250 px, 10–50 KB JPG"
+        },
+        "signature": {
+          "label": "Portal Signature",
+          "width_px": 160,
+          "height_px": 70,
+          "min_kb": 5,
+          "max_kb": 20,
+          "format": "JPEG",
+          "dpi": 200,
+          "hint": "160×70 px, 5–20 KB JPG"
+        }
+      }
+    }
+  ]
+}
