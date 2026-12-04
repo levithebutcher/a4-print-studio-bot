@@ -175,32 +175,50 @@ def max_passport_capacity_auto(
     return c_up, r_up, False
 
 
+def _choose_balanced_grid_cols(count: int, max_cols: int, max_rows: int) -> int:
+    """Pick a symmetric column count (e.g., 8 -> 4x2, 6 -> 3x2, 12 -> 4x3) when possible."""
+    if count <= max_cols:
+        return count
+    # Prefer widest balanced divisor >= 3 that fits within max_rows
+    for c in range(max_cols, 1, -1):
+        if count % c == 0 and (count // c) <= max_rows:
+            return c
+    return max_cols
+
+
 def compute_passport_grid_layout(
     photo_size: PhysicalSize,
     count: int,
     gap_mm: float | None = None,
 ) -> list[PlacedItem]:
-    """Lay out `count` exact-mm photos centered neatly on A4 (auto-rotating if more fit per sheet)."""
+    """Lay out `count` exact-mm photos in a balanced, centered grid on A4."""
     g = gap_mm if gap_mm is not None else (5.0 if max(photo_size.width_mm, photo_size.height_mm) >= 95.0 else 3.5)
+    count = max(1, count)
+    c_up, r_up = max_passport_capacity(photo_size, gap_mm=g, margin_mm=10.0)
     cols, rows, rotated = max_passport_capacity_auto(photo_size, gap_mm=g, margin_mm=10.0)
+    # Only rotate large photos (like 4x6) when user prints multiple copies and rotation packs more
+    if rotated and count <= (c_up * r_up):
+        cols, rows, rotated = c_up, r_up, False
+
     pw = photo_size.height_mm if rotated else photo_size.width_mm
     ph = photo_size.width_mm if rotated else photo_size.height_mm
     rot_deg = 90 if rotated else 0
     per_page = cols * rows
 
-    count = max(1, count)
     items: list[PlacedItem] = []
     for idx in range(count):
         page_idx = idx // per_page
         slot = idx % per_page
         items_on_page = min(per_page, count - page_idx * per_page)
-        eff_cols = min(cols, items_on_page)
-        grid_w = eff_cols * pw + (eff_cols - 1) * g
+        grid_cols = _choose_balanced_grid_cols(items_on_page, cols, rows)
+
+        row = slot // grid_cols
+        col = slot % grid_cols
+        # Center incomplete final row gracefully if any, or use full grid width
+        grid_w = grid_cols * pw + (grid_cols - 1) * g
         x_start = (A4_WIDTH_MM - grid_w) / 2.0
         y_start = 12.0
 
-        row = slot // cols
-        col = slot % cols
         x = x_start + col * (pw + g)
         y = y_start + row * (ph + g)
         items.append(PlacedItem(page_idx, 0, x, y, pw, ph, corner_radius_mm=0.0, rotate_deg=rot_deg))

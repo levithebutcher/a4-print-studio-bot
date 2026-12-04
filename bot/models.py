@@ -42,6 +42,7 @@ class IdLayout(str, Enum):
 
 class CutGuideStyle(str, Enum):
     DASHED_BOX = "dashed_box"
+    THIN_BORDER = "thin_border"
     CROP_MARKS = "crop_marks"
     NONE = "none"
 

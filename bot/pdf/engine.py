@@ -86,7 +86,14 @@ def _draw_cut_guides(
     c.setStrokeColor(colors.Color(0.55, 0.55, 0.55))
     c.setLineWidth(0.45)
 
-    if style == CutGuideStyle.DASHED_BOX:
+    if style == CutGuideStyle.THIN_BORDER:
+        c.setStrokeColor(colors.Color(0.38, 0.38, 0.38))
+        c.setLineWidth(0.55)
+        if r_pt > 0.5:
+            c.roundRect(x_pt, y_bot_pt, w_pt, h_pt, r_pt, stroke=1, fill=0)
+        else:
+            c.rect(x_pt, y_bot_pt, w_pt, h_pt, stroke=1, fill=0)
+    elif style == CutGuideStyle.DASHED_BOX:
         c.setDash(2.5, 2.5)
         if r_pt > 0.5:
             c.roundRect(x_pt, y_bot_pt, w_pt, h_pt, r_pt, stroke=1, fill=0)

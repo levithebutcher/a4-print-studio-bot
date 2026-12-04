@@ -48,6 +48,7 @@ def _enhance_label(mode: EnhancementMode) -> str:
 def _cut_label(style: CutGuideStyle) -> str:
     return {
         CutGuideStyle.DASHED_BOX: "Dashed",
+        CutGuideStyle.THIN_BORDER: "Thin Border",
         CutGuideStyle.CROP_MARKS: "Crop Marks",
         CutGuideStyle.NONE: "Off",
     }[style]
@@ -100,7 +101,12 @@ def session_editor_keyboard(session: PrintSession, prefs: UserPreferences) -> In
     active = session.active_asset
     cur_enh = active.enhance_mode if active else EnhancementMode.AUTO
     cur_crop = active.crop_mode if active else CropMode.AUTO_PERSPECTIVE
-    cur_cut = session.cut_guides_override or prefs.cut_guides
+    if session.cut_guides_override is not None:
+        cur_cut = session.cut_guides_override
+    elif session.mode == JobMode.PASSPORT_PHOTO and prefs.cut_guides == CutGuideStyle.DASHED_BOX:
+        cur_cut = CutGuideStyle.THIN_BORDER
+    else:
+        cur_cut = prefs.cut_guides
 
     if session.mode == JobMode.ID_CARD:
         kb.button(text="🖨️ Print A4 PDF", callback_data="act:print")

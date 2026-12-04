@@ -4,6 +4,7 @@ import io
 import logging
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -16,6 +17,9 @@ logger = logging.getLogger(__name__)
 
 _REMBG_SESSION = None
 _REMBG_LOCK = threading.Lock()
+_YUNET_DETECTOR = None
+_YUNET_LOCK = threading.Lock()
+_YUNET_MODEL_PATH = Path(__file__).resolve().parent / "models" / "face_detection_yunet_2023mar.onnx"
 
 _BG_BGR_MAP: dict[PassportBgMode, tuple[int, int, int]] = {
     PassportBgMode.WHITE: (255, 255, 255),
@@ -25,48 +29,77 @@ _BG_BGR_MAP: dict[PassportBgMode, tuple[int, int, int]] = {
 
 
 @dataclass
+class FaceObservation:
+    box: tuple[int, int, int, int]  # (x, y, w, h)
+    eye_center: tuple[float, float]
+
+
+@dataclass
 class PortraitResult:
     bgr: np.ndarray
     face_detected: bool
 
 
-def _get_face_cascade() -> cv2.CascadeClassifier | None:
+def _get_yunet_detector():
+    global _YUNET_DETECTOR  # noqa: PLW0603
+    if _YUNET_DETECTOR is not None:
+        return _YUNET_DETECTOR
+    if not _YUNET_MODEL_PATH.exists():
+        return None
     try:
-        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-        clf = cv2.CascadeClassifier(cascade_path)
-        return None if clf.empty() else clf
-    except Exception:  # noqa: BLE001
+        _YUNET_DETECTOR = cv2.FaceDetectorYN.create(
+            str(_YUNET_MODEL_PATH),
+            "",
+            (320, 320),
+            score_threshold=0.55,
+            nms_threshold=0.3,
+            top_k=500,
+        )
+        return _YUNET_DETECTOR
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("YuNet load failed: %s", exc)
         return None
 
 
-def detect_largest_face(bgr: np.ndarray) -> tuple[int, int, int, int] | None:
-    """Detect the primary frontal face (x, y, w, h) in the image."""
-    clf = _get_face_cascade()
-    if clf is None:
+def detect_primary_face(bgr: np.ndarray) -> FaceObservation | None:
+    """Detect primary frontal face and eye midpoint using OpenCV YuNet CNN."""
+    det = _get_yunet_detector()
+    if det is None:
         return None
 
     h, w = bgr.shape[:2]
     scale = 1.0
-    if max(h, w) > 900:
-        scale = 900.0 / max(h, w)
-        small = cv2.resize(bgr, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
+    if max(h, w) > 800:
+        scale = 800.0 / max(h, w)
+        small = cv2.resize(bgr, (max(32, round(w * scale)), max(32, round(h * scale))), interpolation=cv2.INTER_AREA)
     else:
         small = bgr
 
-    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    gray = cv2.equalizeHist(gray)
-    min_sz = max(24, round(min(gray.shape[:2]) * 0.10))
-    faces = clf.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(min_sz, min_sz))
-    if len(faces) == 0:
+    sh, sw = small.shape[:2]
+    with _YUNET_LOCK:
+        det.setInputSize((sw, sh))
+        _, faces = det.detect(small)
+
+    if faces is None or len(faces) == 0:
         return None
 
-    x, y, fw, fh = max(faces, key=lambda f: int(f[2]) * int(f[3]))
-    return (
-        round(x / scale),
-        round(y / scale),
-        round(fw / scale),
-        round(fh / scale),
+    # Pick largest confident face
+    best = max(faces, key=lambda f: float(f[2]) * float(f[3]) * (0.5 + float(f[14])))
+    bx, by, bw, bh = float(best[0]) / scale, float(best[1]) / scale, float(best[2]) / scale, float(best[3]) / scale
+    rx, ry = float(best[4]) / scale, float(best[5]) / scale
+    lx, ly = float(best[6]) / scale, float(best[7]) / scale
+    eye_cx = (rx + lx) * 0.5
+    eye_cy = (ry + ly) * 0.5
+    return FaceObservation(
+        box=(round(bx), round(by), max(1, round(bw)), max(1, round(bh))),
+        eye_center=(eye_cx, eye_cy),
     )
+
+
+def detect_largest_face(bgr: np.ndarray) -> tuple[int, int, int, int] | None:
+    """Detect the primary frontal face (x, y, w, h) in the image."""
+    obs = detect_primary_face(bgr)
+    return obs.box if obs is not None else None
 
 
 def _crop_with_padding(
@@ -139,24 +172,25 @@ def _center_crop_aspect(
     pan_y: float = 0.0,
     pad_color: tuple[int, int, int] = (255, 255, 255),
 ) -> np.ndarray:
+    """Cover-crop cleanly inside real image bounds without inventing fake white margins."""
     h, w = bgr.shape[:2]
     cur_aspect = w / max(1, h)
     if cur_aspect > target_aspect:
-        base_h = float(h)
-        base_w = base_h * target_aspect
+        max_h = float(h)
+        max_w = max_h * target_aspect
     else:
-        base_w = float(w)
-        base_h = base_w / target_aspect
+        max_w = float(w)
+        max_h = max_w / target_aspect
 
-    zoom = max(0.65, min(2.0, zoom_factor))
-    crop_w = max(20, round(base_w / zoom))
-    crop_h = max(20, round(base_h / zoom))
+    zoom = max(1.0, min(2.2, zoom_factor))
+    crop_w = max(20, min(w, round(max_w / zoom)))
+    crop_h = max(20, min(h, round(max_h / zoom)))
 
     cx = w * 0.5 + pan_x * crop_w
-    cy = h * 0.45 + pan_y * crop_h  # Slightly upper-biased for headshots
-    x0 = round(cx - crop_w * 0.5)
-    y0 = round(cy - crop_h * 0.5)
-    return _crop_with_padding(bgr, x0, y0, x0 + crop_w, y0 + crop_h, pad_color=pad_color)
+    cy = h * 0.48 + pan_y * crop_h
+    x0 = max(0, min(w - crop_w, round(cx - crop_w * 0.5)))
+    y0 = max(0, min(h - crop_h, round(cy - crop_h * 0.5)))
+    return bgr[y0 : y0 + crop_h, x0 : x0 + crop_w]
 
 
 def _replace_background_rembg(bgr: np.ndarray, bg_bgr: tuple[int, int, int]) -> np.ndarray | None:
@@ -306,9 +340,9 @@ def frame_passport_photo(
         # Neutral clean white padding if zoomed out or fit_whole letterboxed
         pad_color = (255, 255, 255)
 
-    face = detect_largest_face(bgr)
-    face_detected = face is not None
-    zoom = max(0.65, min(2.0, zoom_factor))
+    face_obs = detect_primary_face(bgr)
+    face_detected = face_obs is not None
+    zoom = max(0.70, min(2.2, zoom_factor))
 
     # For FIT_WHOLE / FILL_CENTER with BG replacement, replace BG first so padded margins match seamlessly
     work_bgr = bgr
@@ -336,27 +370,36 @@ def frame_passport_photo(
             pan_y=pan_y,
             pad_color=pad_color,
         )
-    elif face is not None:
+    elif face_obs is not None:
         h_img, w_img = bgr.shape[:2]
-        fx, fy, fw, fh = face
-        face_cx = fx + fw * 0.5
-        face_cy = fy + fh * 0.45
+        fx, fy, fw, fh = face_obs.box
+        eye_cx, eye_cy = face_obs.eye_center
 
-        # Natural biometric proportions (~38-40% Haar face height keeps hair + shoulders comfortably)
-        head_ratio = 0.36 if abs(target_aspect - 1.0) < 0.08 else 0.40
-        base_h = max(int(round(fh / head_ratio)), fh + 24)
-        # If input is already a nicely framed portrait (face <= 44% of height), don't crop tighter unnecessarily
-        if fh / max(1, h_img) <= 0.44 and abs(w_img / max(1, h_img) - target_aspect) < 0.25:
-            base_h = max(base_h, round(min(h_img, w_img / target_aspect)))
+        # Max aspect-matching rectangle inside the actual image (never invent fake white top bars!)
+        if (w_img / max(1, h_img)) > target_aspect:
+            max_crop_h = float(h_img)
+            max_crop_w = max_crop_h * target_aspect
+        else:
+            max_crop_w = float(w_img)
+            max_crop_h = max_crop_w / target_aspect
 
-        crop_h = max(24, round(base_h / zoom))
-        crop_w = max(24, round(crop_h * target_aspect))
+        # Biometric passport target: YuNet face box (brow-to-chin) ~ 44-48% of frame height
+        # leaves clean ~12% hair headroom and ~22% shoulders at bottom.
+        head_ratio = 0.42 if abs(target_aspect - 1.0) < 0.08 else 0.46
+        ideal_h = max(float(fh) / head_ratio, float(fh) + 24.0)
+        # Keep zoom=1.0 comfortable when image is already tightly framed around portrait
+        base_h = min(max_crop_h, ideal_h)
 
-        cx = face_cx + pan_x * crop_w
-        cy = face_cy + pan_y * crop_h
-        x0 = round(cx - crop_w * 0.5)
-        y0 = round(cy - crop_h * 0.41)
-        cropped = _crop_with_padding(bgr, x0, y0, x0 + crop_w, y0 + crop_h, pad_color=pad_color)
+        crop_h = max(24, min(round(max_crop_h), round(base_h / zoom)))
+        crop_w = max(24, min(round(max_crop_w), round(crop_h * target_aspect)))
+        crop_h = min(h_img, round(crop_w / target_aspect))
+
+        # Place eye midpoint horizontally centered and ~42% down from top edge
+        cx = eye_cx + pan_x * crop_w
+        y_target = eye_cy - crop_h * 0.42 + pan_y * crop_h
+        x0 = max(0, min(w_img - crop_w, round(cx - crop_w * 0.5)))
+        y0 = max(0, min(h_img - crop_h, round(y_target)))
+        cropped = bgr[y0 : y0 + crop_h, x0 : x0 + crop_w]
     else:
         cropped = _center_crop_aspect(
             bgr,

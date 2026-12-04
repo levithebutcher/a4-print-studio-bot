@@ -51,6 +51,7 @@ _ENHANCE_CYCLE = [
 ]
 
 _CUT_CYCLE = [
+    CutGuideStyle.THIN_BORDER,
     CutGuideStyle.DASHED_BOX,
     CutGuideStyle.CROP_MARKS,
     CutGuideStyle.NONE,

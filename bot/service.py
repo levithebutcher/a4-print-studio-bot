@@ -375,7 +375,12 @@ def build_session_output_sync(
     """Generate the calibrated A4 PDF and preview PNG for the current session."""
     assets_bgr = [load_image_exif_clean(a.processed_path) for a in session.assets]
     placed = _compute_placed_items(session, assets_bgr, prefs)
-    cut_guides = session.cut_guides_override or prefs.cut_guides
+    if session.cut_guides_override is not None:
+        cut_guides = session.cut_guides_override
+    elif session.mode == JobMode.PASSPORT_PHOTO and prefs.cut_guides == CutGuideStyle.DASHED_BOX:
+        cut_guides = CutGuideStyle.THIN_BORDER
+    else:
+        cut_guides = prefs.cut_guides
 
     out_id = uuid.uuid4().hex[:8]
     pdf_path = session.workspace_dir / f"A4_Print_{out_id}.pdf"
