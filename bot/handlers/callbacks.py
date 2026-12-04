@@ -22,6 +22,7 @@ from bot.keyboards import (
     settings_keyboard,
 )
 from bot.models import (
+    AttireStyle,
     CropMode,
     CutGuideStyle,
     DocMarginPreset,
@@ -394,6 +395,18 @@ async def cb_photo_studio_edit(
             session.photo_contrast = round(min(1.45, session.photo_contrast + 0.12), 2)
         elif action == "cminus":
             session.photo_contrast = round(max(0.70, session.photo_contrast - 0.12), 2)
+        elif action == "studio":
+            session.studio_enhance = not session.studio_enhance
+        elif action == "align":
+            session.align_pose = not session.align_pose
+        elif action == "attire":
+            cycle = [
+                AttireStyle.NONE,
+                AttireStyle.BLACK_BLAZER,
+                AttireStyle.NAVY_BLAZER,
+                AttireStyle.WHITE_SHIRT,
+            ]
+            session.attire_style = cycle[(cycle.index(session.attire_style) + 1) % len(cycle)]
         elif action == "reset":
             session.photo_zoom = 1.0
             session.photo_pan_x = 0.0
@@ -402,6 +415,9 @@ async def cb_photo_studio_edit(
             session.photo_contrast = 1.0
             session.photo_name_date = None
             session.passport_bg = PassportBgMode.ORIGINAL
+            session.studio_enhance = True
+            session.align_pose = True
+            session.attire_style = AttireStyle.NONE
 
         await call.answer("Updating...")
         session.assets[-1] = await asyncio.to_thread(

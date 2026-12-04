@@ -5,6 +5,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from bot.config import PASSPORT_SIZES
 from bot.models import (
+    AttireStyle,
     CropMode,
     CutGuideStyle,
     DocMarginPreset,
@@ -192,10 +193,20 @@ def session_editor_keyboard(session: PrintSession, prefs: UserPreferences) -> In
         kb.button(text=strip_lbl, callback_data="ped:strip")
         kb.button(text="↺ Reset", callback_data="ped:reset")
 
+        attire_lbl = {
+            AttireStyle.NONE: "👔 Suit: Off",
+            AttireStyle.BLACK_BLAZER: "👔 Suit: Black",
+            AttireStyle.NAVY_BLAZER: "👔 Suit: Navy",
+            AttireStyle.WHITE_SHIRT: "👔 White Shirt",
+        }[session.attire_style]
+        kb.button(text=f"✨ Studio: {'On' if session.studio_enhance else 'Off'}", callback_data="ped:studio")
+        kb.button(text=f"⚖️ Align: {'On' if session.align_pose else 'Off'}", callback_data="ped:align")
+        kb.button(text=attire_lbl, callback_data="ped:attire")
+
         kb.button(text=f"✂️ {_cut_label(cur_cut)}", callback_data="act:cut_cycle")
         kb.button(text="🗑️ Wipe Session", callback_data="act:wipe")
 
-        kb.adjust(3, 3, 5, cnt_row_len, 4, 6, 5, 2)
+        kb.adjust(3, 3, 5, cnt_row_len, 4, 6, 5, 3, 2)
         return kb.as_markup()
 
     if session.mode == JobMode.FORM_UPLOAD:
@@ -271,6 +282,17 @@ def session_editor_keyboard(session: PrintSession, prefs: UserPreferences) -> In
                 kb.button(text=strip_lbl, callback_data="ped:strip")
             kb.button(text="↺ Reset", callback_data="ped:reset")
             row_sizes.append(5 if slot_spec.allow_name_date_strip else 4)
+
+            attire_lbl = {
+                AttireStyle.NONE: "👔 Suit: Off",
+                AttireStyle.BLACK_BLAZER: "👔 Suit: Black",
+                AttireStyle.NAVY_BLAZER: "👔 Suit: Navy",
+                AttireStyle.WHITE_SHIRT: "👔 White Shirt",
+            }[session.attire_style]
+            kb.button(text=f"✨ Studio: {'On' if session.studio_enhance else 'Off'}", callback_data="ped:studio")
+            kb.button(text=f"⚖️ Align: {'On' if session.align_pose else 'Off'}", callback_data="ped:align")
+            kb.button(text=attire_lbl, callback_data="ped:attire")
+            row_sizes.append(3)
 
         kb.button(text="🖼️ A4 Print Sheet", callback_data="act:to_sheet")
         kb.button(text="🗑️ Wipe Session", callback_data="act:wipe")

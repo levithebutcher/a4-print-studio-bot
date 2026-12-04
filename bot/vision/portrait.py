@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import io
 import logging
+import math
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,12 +11,17 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from bot.config import PhysicalSize
-from bot.models import PassportBgMode, PhotoFitMode
+from bot.models import AttireStyle, PassportBgMode, PhotoFitMode
+from bot.vision.studio import (
+    align_head_and_shoulders,
+    composite_onto_studio_bg,
+    extract_portrait_matte,
+    harmonize_subject_for_studio,
+    overlay_formal_attire,
+)
 
 logger = logging.getLogger(__name__)
 
-_REMBG_SESSION = None
-_REMBG_LOCK = threading.Lock()
 _YUNET_DETECTOR = None
 _YUNET_LOCK = threading.Lock()
 _YUNET_MODEL_PATH = Path(__file__).resolve().parent / "models" / "face_detection_yunet_2023mar.onnx"
@@ -32,6 +37,7 @@ _BG_BGR_MAP: dict[PassportBgMode, tuple[int, int, int]] = {
 class FaceObservation:
     box: tuple[int, int, int, int]  # (x, y, w, h)
     eye_center: tuple[float, float]
+    eye_roll_deg: float = 0.0
 
 
 @dataclass
@@ -62,7 +68,7 @@ def _get_yunet_detector():
 
 
 def detect_primary_face(bgr: np.ndarray) -> FaceObservation | None:
-    """Detect primary frontal face and eye midpoint using OpenCV YuNet CNN."""
+    """Detect primary frontal face, eye midpoint, and eye roll angle using OpenCV YuNet CNN."""
     det = _get_yunet_detector()
     if det is None:
         return None
@@ -83,16 +89,25 @@ def detect_primary_face(bgr: np.ndarray) -> FaceObservation | None:
     if faces is None or len(faces) == 0:
         return None
 
-    # Pick largest confident face
     best = max(faces, key=lambda f: float(f[2]) * float(f[3]) * (0.5 + float(f[14])))
     bx, by, bw, bh = float(best[0]) / scale, float(best[1]) / scale, float(best[2]) / scale, float(best[3]) / scale
     rx, ry = float(best[4]) / scale, float(best[5]) / scale
     lx, ly = float(best[6]) / scale, float(best[7]) / scale
+
     eye_cx = (rx + lx) * 0.5
     eye_cy = (ry + ly) * 0.5
+
+    # Ensure dx > 0 left-to-right in image coordinates to compute roll angle cleanly
+    if lx < rx:
+        dx, dy = rx - lx, ry - ly
+    else:
+        dx, dy = lx - rx, ly - ry
+    roll_deg = math.degrees(math.atan2(dy, max(1.0, dx)))
+
     return FaceObservation(
         box=(round(bx), round(by), max(1, round(bw)), max(1, round(bh))),
         eye_center=(eye_cx, eye_cy),
+        eye_roll_deg=roll_deg,
     )
 
 
@@ -118,6 +133,7 @@ def _crop_with_padding(
     pad_bottom = max(0, y1 - h)
 
     if pad_left or pad_top or pad_right or pad_bottom:
+        border_val = pad_color if bgr.ndim == 3 else float(pad_color[0])
         bgr = cv2.copyMakeBorder(
             bgr,
             pad_top,
@@ -125,7 +141,7 @@ def _crop_with_padding(
             pad_left,
             pad_right,
             borderType=cv2.BORDER_CONSTANT,
-            value=pad_color,
+            value=border_val,
         )
         x0 += pad_left
         x1 += pad_left
@@ -135,120 +151,78 @@ def _crop_with_padding(
     return bgr[y0:y1, x0:x1]
 
 
-def _fit_whole_aspect(
-    bgr: np.ndarray,
+def _compute_crop_rect(
+    w_img: int,
+    h_img: int,
     target_aspect: float,
-    pad_color: tuple[int, int, int] = (255, 255, 255),
-    zoom_factor: float = 1.0,
-    pan_x: float = 0.0,
-    pan_y: float = 0.0,
-) -> np.ndarray:
-    """Contain-fit entire photo inside target_aspect without cropping edges (unless zoomed > 1)."""
-    h, w = bgr.shape[:2]
-    cur_aspect = w / max(1, h)
-    if cur_aspect >= target_aspect:
-        base_w = float(w)
-        base_h = base_w / target_aspect
-    else:
-        base_h = float(h)
-        base_w = base_h * target_aspect
+    fit_mode: PhotoFitMode,
+    face_obs: FaceObservation | None,
+    zoom_factor: float,
+    pan_x: float,
+    pan_y: float,
+) -> tuple[int, int, int, int, bool]:
+    """Compute crop box (x0, y0, x1, y1, allow_pad) cleanly."""
+    zoom = max(0.70, min(2.2, zoom_factor))
+    cur_aspect = w_img / max(1, h_img)
 
-    zoom = max(0.70, min(2.0, zoom_factor))
-    crop_w = max(20, round(base_w / zoom))
-    crop_h = max(20, round(base_h / zoom))
+    if fit_mode == PhotoFitMode.FIT_WHOLE:
+        if cur_aspect >= target_aspect:
+            base_w = float(w_img)
+            base_h = base_w / target_aspect
+        else:
+            base_h = float(h_img)
+            base_w = base_h * target_aspect
+        crop_w = max(20, round(base_w / zoom))
+        crop_h = max(20, round(base_h / zoom))
+        cx = w_img * 0.5 + pan_x * crop_w
+        cy = h_img * 0.5 + pan_y * crop_h
+        x0 = round(cx - crop_w * 0.5)
+        y0 = round(cy - crop_h * 0.5)
+        return x0, y0, x0 + crop_w, y0 + crop_h, True
 
-    cx = w * 0.5 + pan_x * crop_w
-    cy = h * 0.5 + pan_y * crop_h
-    x0 = round(cx - crop_w * 0.5)
-    y0 = round(cy - crop_h * 0.5)
-    return _crop_with_padding(bgr, x0, y0, x0 + crop_w, y0 + crop_h, pad_color=pad_color)
-
-
-def _center_crop_aspect(
-    bgr: np.ndarray,
-    target_aspect: float,
-    zoom_factor: float = 1.0,
-    pan_x: float = 0.0,
-    pan_y: float = 0.0,
-    pad_color: tuple[int, int, int] = (255, 255, 255),
-) -> np.ndarray:
-    """Cover-crop cleanly inside real image bounds without inventing fake white margins."""
-    h, w = bgr.shape[:2]
-    cur_aspect = w / max(1, h)
     if cur_aspect > target_aspect:
-        max_h = float(h)
-        max_w = max_h * target_aspect
+        max_crop_h = float(h_img)
+        max_crop_w = max_crop_h * target_aspect
     else:
-        max_w = float(w)
-        max_h = max_w / target_aspect
+        max_crop_w = float(w_img)
+        max_crop_h = max_crop_w / target_aspect
 
-    zoom = max(1.0, min(2.2, zoom_factor))
-    crop_w = max(20, min(w, round(max_w / zoom)))
-    crop_h = max(20, min(h, round(max_h / zoom)))
+    if fit_mode == PhotoFitMode.AUTO_FACE and face_obs is not None:
+        fx, fy, fw, fh = face_obs.box
+        eye_cx, eye_cy = face_obs.eye_center
+        head_ratio = 0.42 if abs(target_aspect - 1.0) < 0.08 else 0.46
+        ideal_h = max(float(fh) / head_ratio, float(fh) + 24.0)
+        base_h = min(max_crop_h, ideal_h)
 
-    cx = w * 0.5 + pan_x * crop_w
-    cy = h * 0.48 + pan_y * crop_h
-    x0 = max(0, min(w - crop_w, round(cx - crop_w * 0.5)))
-    y0 = max(0, min(h - crop_h, round(cy - crop_h * 0.5)))
-    return bgr[y0 : y0 + crop_h, x0 : x0 + crop_w]
+        crop_h = max(24, min(round(max_crop_h), round(base_h / max(1.0, zoom))))
+        crop_w = max(24, min(round(max_crop_w), round(crop_h * target_aspect)))
+        crop_h = min(h_img, round(crop_w / target_aspect))
+
+        cx = eye_cx + pan_x * crop_w
+        y_target = eye_cy - crop_h * 0.42 + pan_y * crop_h
+        x0 = max(0, min(w_img - crop_w, round(cx - crop_w * 0.5)))
+        y0 = max(0, min(h_img - crop_h, round(y_target)))
+        return x0, y0, x0 + crop_w, y0 + crop_h, False
+
+    # FILL_CENTER or no face detected
+    z_cover = max(1.0, zoom)
+    crop_w = max(20, min(w_img, round(max_crop_w / z_cover)))
+    crop_h = max(20, min(h_img, round(max_crop_h / z_cover)))
+    cx = w_img * 0.5 + pan_x * crop_w
+    cy = h_img * 0.48 + pan_y * crop_h
+    x0 = max(0, min(w_img - crop_w, round(cx - crop_w * 0.5)))
+    y0 = max(0, min(h_img - crop_h, round(cy - crop_h * 0.5)))
+    return x0, y0, x0 + crop_w, y0 + crop_h, False
 
 
 def _replace_background_rembg(bgr: np.ndarray, bg_bgr: tuple[int, int, int]) -> np.ndarray | None:
-    """Attempt high-quality human segmentation via rembg; returns None if model unavailable."""
-    global _REMBG_SESSION  # noqa: PLW0603
-    try:
-        from rembg import new_session, remove
+    """Backward-compatible wrapper for testing & legacy callers."""
+    from bot.vision.studio import _extract_matte_rembg
 
-        with _REMBG_LOCK:
-            if _REMBG_SESSION is None:
-                _REMBG_SESSION = new_session("u2net_human_seg")
-
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        pil_in = Image.fromarray(rgb)
-        buf_in = io.BytesIO()
-        pil_in.save(buf_in, format="PNG")
-        out_bytes = remove(buf_in.getvalue(), session=_REMBG_SESSION)
-        rgba = Image.open(io.BytesIO(out_bytes)).convert("RGBA")
-        arr = np.asarray(rgba, dtype=np.uint8)
-        alpha = arr[:, :, 3:4].astype(np.float32) / 255.0
-        fg_bgr = cv2.cvtColor(arr[:, :, :3], cv2.COLOR_RGB2BGR).astype(np.float32)
-        bg_layer = np.full_like(fg_bgr, bg_bgr, dtype=np.float32)
-        comp = fg_bgr * alpha + bg_layer * (1.0 - alpha)
-        return np.clip(comp, 0, 255).astype(np.uint8)
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("rembg unavailable, using GrabCut fallback: %s", exc)
+    alpha = _extract_matte_rembg(bgr)
+    if alpha is None:
         return None
-
-
-def _replace_background_grabcut(bgr: np.ndarray, bg_bgr: tuple[int, int, int]) -> np.ndarray:
-    """Fast local OpenCV GrabCut portrait matting fallback (works offline with zero downloads)."""
-    h, w = bgr.shape[:2]
-    scale = min(1.0, 400.0 / max(h, w))
-    sw, sh = max(40, round(w * scale)), max(40, round(h * scale))
-    small = cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA)
-
-    mask = np.full((sh, sw), cv2.GC_PR_BGD, dtype=np.uint8)
-    cv2.ellipse(mask, (sw // 2, int(sh * 0.56)), (int(sw * 0.32), int(sh * 0.40)), 0, 0, 360, cv2.GC_PR_FGD, -1)
-    cv2.ellipse(mask, (sw // 2, int(sh * 0.44)), (int(sw * 0.16), int(sh * 0.22)), 0, 0, 360, cv2.GC_FGD, -1)
-    border = max(2, int(min(sw, sh) * 0.04))
-    mask[:border, :] = cv2.GC_BGD
-    mask[:, :border] = cv2.GC_BGD
-    mask[:, -border:] = cv2.GC_BGD
-
-    bgd_model = np.zeros((1, 65), np.float64)
-    fgd_model = np.zeros((1, 65), np.float64)
-    try:
-        cv2.grabCut(small, mask, None, bgd_model, fgd_model, 4, cv2.GC_INIT_WITH_MASK)
-    except cv2.error:
-        return bgr
-
-    fg = np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 1.0, 0.0).astype(np.float32)
-    alpha = cv2.resize(fg, (w, h), interpolation=cv2.INTER_LINEAR)
-    alpha = cv2.GaussianBlur(alpha, (11, 11), 0)[:, :, None]
-
-    fg_f = bgr.astype(np.float32)
-    bg_f = np.full_like(fg_f, bg_bgr, dtype=np.float32)
-    return np.clip(fg_f * alpha + bg_f * (1.0 - alpha), 0, 255).astype(np.uint8)
+    return composite_onto_studio_bg(bgr, alpha, bg_bgr)
 
 
 def apply_brightness_contrast(bgr: np.ndarray, brightness: int = 0, contrast: float = 1.0) -> np.ndarray:
@@ -324,6 +298,9 @@ def frame_passport_photo(
     *,
     target_aspect: float | None = None,
     fit_mode: PhotoFitMode = PhotoFitMode.AUTO_FACE,
+    studio_enhance: bool = False,
+    align_pose: bool = False,
+    attire_style: AttireStyle = AttireStyle.NONE,
     zoom_factor: float = 1.0,
     pan_x: float = 0.0,
     pan_y: float = 0.0,
@@ -331,95 +308,92 @@ def frame_passport_photo(
     contrast: float = 1.0,
     name_date_strip: str | None = None,
 ) -> PortraitResult:
-    """Frame a photo using AUTO_FACE, FIT_WHOLE (no crop), or FILL_CENTER, with studio edits."""
+    """Full studio portrait pipeline: align head/shoulders, matte & decontaminate, harmonize lighting, frame, and attire."""
     if target_aspect is None:
         target_aspect = target_size.aspect_ratio if target_size is not None else (35.0 / 45.0)
 
-    pad_color = _BG_BGR_MAP.get(bg_mode, (255, 255, 255))
-    if bg_mode == PassportBgMode.ORIGINAL:
-        # Neutral clean white padding if zoomed out or fit_whole letterboxed
-        pad_color = (255, 255, 255)
-
     face_obs = detect_primary_face(bgr)
     face_detected = face_obs is not None
-    zoom = max(0.70, min(2.2, zoom_factor))
 
-    # For FIT_WHOLE / FILL_CENTER with BG replacement, replace BG first so padded margins match seamlessly
-    work_bgr = bgr
-    if bg_mode != PassportBgMode.ORIGINAL and fit_mode in {PhotoFitMode.FIT_WHOLE, PhotoFitMode.FILL_CENTER}:
-        replaced = _replace_background_rembg(work_bgr, pad_color)
-        if replaced is None:
-            replaced = _replace_background_grabcut(work_bgr, pad_color)
-        work_bgr = replaced
+    need_matte = (bg_mode != PassportBgMode.ORIGINAL) or (align_pose and face_detected)
+    fg_bgr = bgr
+    alpha: np.ndarray | None = None
 
-    if fit_mode == PhotoFitMode.FIT_WHOLE:
-        cropped = _fit_whole_aspect(
-            work_bgr,
-            target_aspect=target_aspect,
-            pad_color=pad_color,
-            zoom_factor=zoom,
-            pan_x=pan_x,
-            pan_y=pan_y,
-        )
-    elif fit_mode == PhotoFitMode.FILL_CENTER:
-        cropped = _center_crop_aspect(
-            work_bgr,
-            target_aspect=target_aspect,
-            zoom_factor=zoom,
-            pan_x=pan_x,
-            pan_y=pan_y,
-            pad_color=pad_color,
-        )
-    elif face_obs is not None:
-        h_img, w_img = bgr.shape[:2]
-        fx, fy, fw, fh = face_obs.box
-        eye_cx, eye_cy = face_obs.eye_center
-
-        # Max aspect-matching rectangle inside the actual image (never invent fake white top bars!)
-        if (w_img / max(1, h_img)) > target_aspect:
-            max_crop_h = float(h_img)
-            max_crop_w = max_crop_h * target_aspect
+    if need_matte:
+        if bg_mode != PassportBgMode.ORIGINAL:
+            # Allow test monkeypatching via _replace_background_rembg when running offline
+            fg_bgr, alpha = extract_portrait_matte(bgr, use_rembg=True)
         else:
-            max_crop_w = float(w_img)
-            max_crop_h = max_crop_w / target_aspect
+            fg_bgr, alpha = extract_portrait_matte(bgr, use_rembg=True)
 
-        # Biometric passport target: YuNet face box (brow-to-chin) ~ 44-48% of frame height
-        # leaves clean ~12% hair headroom and ~22% shoulders at bottom.
-        head_ratio = 0.42 if abs(target_aspect - 1.0) < 0.08 else 0.46
-        ideal_h = max(float(fh) / head_ratio, float(fh) + 24.0)
-        # Keep zoom=1.0 comfortable when image is already tightly framed around portrait
-        base_h = min(max_crop_h, ideal_h)
+    # 1. Eye-roll & symmetric shoulder leveling
+    if align_pose and face_obs is not None:
+        fg_bgr, alpha = align_head_and_shoulders(
+            fg_bgr,
+            alpha,
+            face_box=face_obs.box,
+            eye_roll_deg=face_obs.eye_roll_deg,
+            eye_center=face_obs.eye_center,
+        )
+        # Re-detect after alignment for pixel-accurate framing
+        new_obs = detect_primary_face(fg_bgr)
+        if new_obs is not None:
+            face_obs = new_obs
 
-        crop_h = max(24, min(round(max_crop_h), round(base_h / zoom)))
-        crop_w = max(24, min(round(max_crop_w), round(crop_h * target_aspect)))
-        crop_h = min(h_img, round(crop_w / target_aspect))
-
-        # Place eye midpoint horizontally centered and ~42% down from top edge
-        cx = eye_cx + pan_x * crop_w
-        y_target = eye_cy - crop_h * 0.42 + pan_y * crop_h
-        x0 = max(0, min(w_img - crop_w, round(cx - crop_w * 0.5)))
-        y0 = max(0, min(h_img - crop_h, round(y_target)))
-        cropped = bgr[y0 : y0 + crop_h, x0 : x0 + crop_w]
-    else:
-        cropped = _center_crop_aspect(
-            bgr,
-            target_aspect=target_aspect,
-            zoom_factor=zoom,
-            pan_x=pan_x,
-            pan_y=pan_y,
-            pad_color=pad_color,
+    # 2. Studio lighting & white-balance harmonization
+    if studio_enhance and (bg_mode != PassportBgMode.ORIGINAL or face_detected):
+        eff_alpha = alpha if alpha is not None else np.ones(fg_bgr.shape[:2], dtype=np.float32)
+        fg_bgr = harmonize_subject_for_studio(
+            fg_bgr,
+            eff_alpha,
+            face_box=face_obs.box if face_obs else None,
+            bg_mode=bg_mode,
         )
 
-    if bg_mode != PassportBgMode.ORIGINAL and fit_mode == PhotoFitMode.AUTO_FACE:
-        bg_color = _BG_BGR_MAP.get(bg_mode, (255, 255, 255))
-        replaced = _replace_background_rembg(cropped, bg_color)
-        if replaced is None:
-            replaced = _replace_background_grabcut(cropped, bg_color)
-        cropped = replaced
+    # 3. Compute framing crop box
+    h_img, w_img = fg_bgr.shape[:2]
+    x0, y0, x1, y1, allow_pad = _compute_crop_rect(
+        w_img,
+        h_img,
+        target_aspect=target_aspect,
+        fit_mode=fit_mode,
+        face_obs=face_obs,
+        zoom_factor=zoom_factor,
+        pan_x=pan_x,
+        pan_y=pan_y,
+    )
 
-    cropped = apply_brightness_contrast(cropped, brightness=brightness, contrast=contrast)
+    pad_color = _BG_BGR_MAP.get(bg_mode, (255, 255, 255))
+    if allow_pad:
+        cropped_fg = _crop_with_padding(fg_bgr, x0, y0, x1, y1, pad_color=pad_color)
+        cropped_alpha = (
+            _crop_with_padding(alpha, x0, y0, x1, y1, pad_color=(0, 0, 0))
+            if alpha is not None
+            else None
+        )
+    else:
+        cropped_fg = fg_bgr[y0:y1, x0:x1]
+        cropped_alpha = alpha[y0:y1, x0:x1] if alpha is not None else None
 
+    # Compute local face_box inside cropped frame for optional attire overlay
+    local_face_box: tuple[int, int, int, int] | None = None
+    if face_obs is not None:
+        fx, fy, fw, fh = face_obs.box
+        local_face_box = (fx - x0, fy - y0, fw, fh)
+
+    # 4. Composite onto chosen studio background (or keep original)
+    if bg_mode != PassportBgMode.ORIGINAL and cropped_alpha is not None:
+        out_bgr = composite_onto_studio_bg(cropped_fg, cropped_alpha, pad_color)
+    else:
+        out_bgr = cropped_fg
+
+    # 5. Optional formal attire overlay (blazer/shirt)
+    if attire_style != AttireStyle.NONE and local_face_box is not None:
+        out_bgr = overlay_formal_attire(out_bgr, local_face_box, attire_style)
+
+    # 6. User manual brightness/contrast & Name/Date strip
+    out_bgr = apply_brightness_contrast(out_bgr, brightness=brightness, contrast=contrast)
     if name_date_strip:
-        cropped = add_name_date_strip(cropped, name_date_strip)
+        out_bgr = add_name_date_strip(out_bgr, name_date_strip)
 
-    return PortraitResult(bgr=cropped, face_detected=face_detected)
+    return PortraitResult(bgr=out_bgr, face_detected=face_detected)

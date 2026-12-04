@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import cv2
 import numpy as np
 import pytest
 
 from bot.config import PASSPORT_35X45, PASSPORT_51X51
-from bot.models import PassportBgMode, PhotoFitMode
+from bot.models import AttireStyle, PassportBgMode, PhotoFitMode
 from bot.presets.registry import parse_custom_print_size_mm
 from bot.vision.portrait import frame_passport_photo
+from bot.vision.studio import (
+    align_head_and_shoulders,
+    extract_portrait_matte,
+    harmonize_subject_for_studio,
+    overlay_formal_attire,
+)
 
 
 def test_passport_framing_exact_aspect_ratios() -> None:
@@ -22,10 +29,10 @@ def test_passport_framing_exact_aspect_ratios() -> None:
 
 
 def test_passport_background_replacement_runs_cleanly_offline(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Ensure GrabCut fallback works cleanly even when rembg returns None
-    import bot.vision.portrait as portrait_mod
+    # Ensure GrabCut + PyMatting fallback works cleanly even when rembg returns None
+    import bot.vision.studio as studio_mod
 
-    monkeypatch.setattr(portrait_mod, "_replace_background_rembg", lambda bgr, bg: None)
+    monkeypatch.setattr(studio_mod, "_extract_matte_rembg", lambda bgr: None)
     img = np.full((500, 400, 3), (90, 90, 120), dtype=np.uint8)
     img[150:380, 120:280] = (140, 160, 200)
 
@@ -33,6 +40,68 @@ def test_passport_background_replacement_runs_cleanly_offline(monkeypatch: pytes
     assert res.bgr.shape[0] > 0 and res.bgr.shape[1] > 0
     # Top corners should be pushed toward pure white
     assert float(res.bgr[5, 5].mean()) > 235.0
+
+
+def test_studio_harmonization_lifts_dim_yellow_face_for_white_bg() -> None:
+    # Simulate dim warm indoor portrait (low L, high yellow B channel)
+    fg = np.full((300, 240, 3), (65, 95, 130), dtype=np.uint8)
+    alpha = np.ones((300, 240), dtype=np.float32)
+    face_box = (70, 50, 100, 120)
+
+    out = harmonize_subject_for_studio(fg, alpha, face_box=face_box, bg_mode=PassportBgMode.WHITE)
+    lab_in = cv2.cvtColor(fg, cv2.COLOR_BGR2LAB)
+    lab_out = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
+    # Luminance lifted toward studio target & yellow cast reduced
+    assert float(lab_out[:, :, 0].mean()) > float(lab_in[:, :, 0].mean()) + 10.0
+    assert float(lab_out[:, :, 2].mean()) < float(lab_in[:, :, 2].mean())
+
+
+def test_shoulder_leveling_balances_uneven_shoulders_preserving_face() -> None:
+    h, w = 480, 400
+    bgr = np.full((h, w, 3), (240, 240, 240), dtype=np.uint8)
+    alpha = np.zeros((h, w), dtype=np.float32)
+
+    # Head centered at (200, 140), box (150, 80, 100, 120)
+    face_box = (150, 80, 100, 120)
+    cv2.ellipse(alpha, (200, 140), (48, 60), 0, 0, 360, 1.0, -1)
+    cv2.ellipse(bgr, (200, 140), (48, 60), 0, 0, 360, (170, 190, 215), -1)
+
+    # Uneven shoulders below neck: left shoulder higher (y=250), right shoulder lower (y=290)
+    pts = np.array([[75, 250], [200, 240], [325, 290], [340, 479], [60, 479]], np.int32)
+    cv2.fillPoly(alpha, [pts], 1.0)
+    cv2.fillPoly(bgr, [pts], (60, 70, 100))
+
+    aligned_bgr, aligned_alpha = align_head_and_shoulders(bgr, alpha, face_box=face_box)
+    assert aligned_alpha is not None
+
+    # Measure left vs right shoulder top y after leveling
+    def _top_y(a: np.ndarray, x0: int, x1: int) -> float:
+        ys = [int(np.flatnonzero(a[215:, x] > 0.5)[0]) + 215 for x in range(x0, x1) if np.any(a[215:, x] > 0.5)]
+        return float(np.median(ys))
+
+    y_l_before = _top_y(alpha, 85, 135)
+    y_r_before = _top_y(alpha, 265, 315)
+    y_l_after = _top_y(aligned_alpha, 85, 135)
+    y_r_after = _top_y(aligned_alpha, 265, 315)
+
+    assert abs(y_l_after - y_r_after) < abs(y_l_before - y_r_before) - 8.0
+    # Face region above neck remains unchanged
+    assert np.array_equal(aligned_bgr[85:185, 165:235], bgr[85:185, 165:235])
+
+
+def test_formal_attire_overlay_and_pymatting_decontamination(monkeypatch: pytest.MonkeyPatch) -> None:
+    import bot.vision.studio as studio_mod
+
+    monkeypatch.setattr(studio_mod, "_extract_matte_rembg", lambda bgr: None)
+    img = np.full((450, 350, 3), (180, 190, 200), dtype=np.uint8)
+    fg, alpha = extract_portrait_matte(img, use_rembg=False)
+    assert fg.shape == img.shape and alpha.shape == (450, 350)
+
+    face_box = (125, 70, 100, 120)
+    suited = overlay_formal_attire(img, face_box=face_box, attire_style=AttireStyle.BLACK_BLAZER)
+    # Suit dark coat pixels applied near bottom left shoulder area, face untouched
+    assert float(suited[360, 80].mean()) < 70.0
+    assert np.array_equal(suited[80:160, 140:210], img[80:160, 140:210])
 
 
 def test_fit_whole_preserves_entire_photo_without_cropping() -> None:

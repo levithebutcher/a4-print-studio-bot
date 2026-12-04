@@ -66,6 +66,13 @@ class PhotoFitMode(str, Enum):
     FILL_CENTER = "fill_center"
 
 
+class AttireStyle(str, Enum):
+    NONE = "none"
+    BLACK_BLAZER = "black_blazer"
+    NAVY_BLAZER = "navy_blazer"
+    WHITE_SHIRT = "white_shirt"
+
+
 class DocMarginPreset(str, Enum):
     COMPACT = "compact"      # 5 mm margin
     STANDARD = "standard"    # 10 mm margin
@@ -129,6 +136,9 @@ class PrintSession:
     # Interactive photo studio edits
     photo_fit_mode: PhotoFitMode = PhotoFitMode.AUTO_FACE
     custom_print_size_mm: tuple[float, float] | None = None
+    studio_enhance: bool = True
+    align_pose: bool = True
+    attire_style: AttireStyle = AttireStyle.NONE
     photo_zoom: float = 1.0
     photo_pan_x: float = 0.0
     photo_pan_y: float = 0.0

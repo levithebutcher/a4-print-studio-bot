@@ -11,6 +11,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from bot.config import A4_HEIGHT_MM, A4_WIDTH_MM, CR80_CARD, PASSPORT_SIZES, PhysicalSize
 from bot.models import (
+    AttireStyle,
     CropMode,
     CutGuideStyle,
     EnhancementMode,
@@ -124,6 +125,9 @@ def process_raw_image_sync(
     *,
     fit_mode: PhotoFitMode = PhotoFitMode.AUTO_FACE,
     custom_print_size_mm: tuple[float, float] | None = None,
+    studio_enhance: bool = True,
+    align_pose: bool = True,
+    attire_style: AttireStyle = AttireStyle.NONE,
     zoom_factor: float = 1.0,
     pan_x: float = 0.0,
     pan_y: float = 0.0,
@@ -164,6 +168,9 @@ def process_raw_image_sync(
             spec,
             bg_mode=passport_bg,
             fit_mode=fit_mode,
+            studio_enhance=studio_enhance,
+            align_pose=align_pose,
+            attire_style=attire_style,
             zoom_factor=zoom_factor,
             pan_x=pan_x,
             pan_y=pan_y,
@@ -194,6 +201,9 @@ def process_raw_image_sync(
                 bg_mode=passport_bg,
                 target_aspect=target_w / max(1, target_h),
                 fit_mode=fit_mode,
+                studio_enhance=studio_enhance,
+                align_pose=align_pose,
+                attire_style=attire_style,
                 zoom_factor=zoom_factor,
                 pan_x=pan_x,
                 pan_y=pan_y,
@@ -288,6 +298,9 @@ def reprocess_existing_asset_sync(
         zoom_factor=zoom_factor if zoom_factor is not None else session.photo_zoom,
         fit_mode=session.photo_fit_mode,
         custom_print_size_mm=session.custom_print_size_mm,
+        studio_enhance=session.studio_enhance,
+        align_pose=session.align_pose,
+        attire_style=session.attire_style,
         pan_x=pan_x if pan_x is not None else session.photo_pan_x,
         pan_y=pan_y if pan_y is not None else session.photo_pan_y,
         brightness=brightness if brightness is not None else session.photo_brightness,
@@ -533,8 +546,14 @@ def _build_summary(
             edits.append(f"BG: {session.passport_bg.value.replace('_', ' ').title()}")
         if session.photo_name_date:
             edits.append(f"Strip: {session.photo_name_date}")
+        if session.studio_enhance:
+            edits.append("Studio Light")
+        if session.align_pose:
+            edits.append("Auto Align")
+        if session.attire_style != AttireStyle.NONE:
+            edits.append(session.attire_style.value.replace("_", " ").title())
         if edits:
-            lines.append(f"🎨 <b>Edits:</b> {' • '.join(edits)}")
+            lines.append(f"🎨 <b>Studio:</b> {' • '.join(edits)}")
     elif session.mode == JobMode.BATCH_SHEET:
         lines.append(f"📦 <b>Batch Sheet:</b> {len(session.assets)} cards packed across {page_count} A4 page(s)")
         lines.append("📏 <b>Exact Size:</b> 85.6 × 54.0 mm each")
