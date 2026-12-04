@@ -49,6 +49,13 @@ Designed for both everyday home printing and high-volume **cyber cafes / CSC ope
 
 ## Setup & Running
 
+### Option A: Run in Google Colab (One-Click)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/levithebutcher/a4-print-studio-bot/blob/main/A4_Print_Studio_Bot_Colab.ipynb)
+
+Open [A4_Print_Studio_Bot_Colab.ipynb](A4_Print_Studio_Bot_Colab.ipynb) in Colab, add `BOT_TOKEN` to Colab Secrets (or paste hidden at prompt), and run the 4 cells.
+
+### Option B: Run Locally
+
 1. **Install dependencies with `uv`:**
    ```bash
    uv sync
