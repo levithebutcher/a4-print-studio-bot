@@ -50,9 +50,9 @@ Designed for both everyday home printing and high-volume **cyber cafes / CSC ope
 ## Setup & Running
 
 ### Option A: Run in Google Colab (One-Click)
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/levithebutcher/a4-print-studio-bot/blob/main/A4_Print_Studio_Bot_Colab.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/levithebutcher/a4-print-studio-bot/blob/main/Boride_A4PrintStudio_Runner.ipynb)
 
-Open [A4_Print_Studio_Bot_Colab.ipynb](A4_Print_Studio_Bot_Colab.ipynb) in Colab, add `BOT_TOKEN` to Colab Secrets (or paste hidden at prompt), and run the 4 cells.
+Open [Boride_A4PrintStudio_Runner.ipynb](Boride_A4PrintStudio_Runner.ipynb) in Colab, fill in your `BOT_TOKEN`, and click **Runtime -> Run all**.
 
 ### Option B: Run Locally
 

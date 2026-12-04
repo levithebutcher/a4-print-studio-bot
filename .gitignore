@@ -10,3 +10,4 @@ tmp/
 *.db
 *.log
 .pytest_cache/
+*_Dev.ipynb
