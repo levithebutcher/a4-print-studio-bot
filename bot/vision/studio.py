@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-import io
+import hashlib
 import logging
 import math
 import threading
+import urllib.request
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -13,51 +15,102 @@ from bot.models import AttireStyle, PassportBgMode
 
 logger = logging.getLogger(__name__)
 
-_REMBG_SESSIONS: dict[str, object] = {}
-_REMBG_LOCK = threading.Lock()
+_SILUETA_URL = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/silueta.onnx"
+_SILUETA_MD5 = "55e59e0d8062d2f5d013f4725ee84782"
+_ORT_SESSION = None
+_ORT_LOCK = threading.Lock()
 
 
-def _select_rembg_model_name() -> str:
-    """Use fast, low-RAM human portrait segmentation (avoids heavy BiRefNet RAM spikes)."""
-    return "u2net_human_seg"
+def _find_or_download_silueta() -> Path | None:
+    """Locate cached silueta.onnx (44 MB) or fetch once atomically with MD5 verification."""
+    candidates = [
+        Path.home() / ".u2net" / "silueta.onnx",
+        Path.home() / ".rembg" / "models" / "silueta" / "silueta.onnx",
+    ]
+    for p in candidates:
+        if p.exists() and p.stat().st_size > 1_000_000:
+            return p
+
+    target = candidates[0]
+    tmp = target.with_suffix(".onnx.part")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        req = urllib.request.Request(_SILUETA_URL, headers={"User-Agent": "a4-print-bot/1.0"})
+        h = hashlib.md5()
+        with urllib.request.urlopen(req, timeout=45) as resp, open(tmp, "wb") as out:
+            while True:
+                chunk = resp.read(262144)
+                if not chunk:
+                    break
+                out.write(chunk)
+                h.update(chunk)
+        if h.hexdigest() != _SILUETA_MD5:
+            tmp.unlink(missing_ok=True)
+            logger.warning("silueta.onnx checksum mismatch; falling back to GrabCut")
+            return None
+        tmp.replace(target)
+        return target
+    except Exception as exc:  # noqa: BLE001
+        tmp.unlink(missing_ok=True)
+        logger.debug("silueta.onnx download failed (%s), falling back to GrabCut", exc)
+        return None
+
+
+def _get_silueta_session():
+    """Load lightweight silueta ONNX session cleanly with bounded CPU threads (~480 MB RSS)."""
+    global _ORT_SESSION  # noqa: PLW0603
+    if _ORT_SESSION is not None:
+        return _ORT_SESSION
+    with _ORT_LOCK:
+        if _ORT_SESSION is not None:
+            return _ORT_SESSION
+        model_path = _find_or_download_silueta()
+        if model_path is None:
+            return None
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 0
+        opts.inter_op_num_threads = 1
+        _ORT_SESSION = ort.InferenceSession(
+            str(model_path),
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+        return _ORT_SESSION
 
 
 def _extract_matte_rembg(bgr: np.ndarray) -> np.ndarray | None:
-    """Return float32 alpha matte in [0.0, 1.0] using lightweight u2net_human_seg, or None."""
-    model_name = _select_rembg_model_name()
+    """Return float32 alpha matte in [0.0, 1.0] using lightweight ONNX silueta, or None."""
     orig_h, orig_w = bgr.shape[:2]
     try:
-        from rembg import new_session, remove
+        sess = _get_silueta_session()
+        if sess is None:
+            return None
 
-        with _REMBG_LOCK:
-            sess = _REMBG_SESSIONS.get(model_name)
-            if sess is None:
-                sess = new_session(model_name)
-                _REMBG_SESSIONS[model_name] = sess
+        small = cv2.resize(
+            bgr,
+            (320, 320),
+            interpolation=cv2.INTER_AREA if max(orig_h, orig_w) > 320 else cv2.INTER_CUBIC,
+        )
+        rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB).astype(np.float32)
+        max_v = float(rgb.max())
+        if max_v > 1e-6:
+            rgb = rgb / max_v
+        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+        inp = np.transpose((rgb - mean) / std, (2, 0, 1))[None, ...].astype(np.float32)
 
-        # Cap input size before segmentation so CPU time & RAM stay tiny (~3x-5x faster)
-        max_side = max(orig_h, orig_w)
-        if max_side > 640:
-            scale = 640.0 / max_side
-            work_bgr = cv2.resize(
-                bgr,
-                (max(64, round(orig_w * scale)), max(64, round(orig_h * scale))),
-                interpolation=cv2.INTER_AREA,
-            )
-        else:
-            work_bgr = bgr
-
-        rgb = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)
-        buf_in = io.BytesIO()
-        Image.fromarray(rgb).save(buf_in, format="PNG")
-        out_bytes = remove(buf_in.getvalue(), session=sess)
-        rgba = Image.open(io.BytesIO(out_bytes)).convert("RGBA")
-        alpha = np.asarray(rgba, dtype=np.uint8)[:, :, 3].astype(np.float32) / 255.0
-        if alpha.shape != (orig_h, orig_w):
-            alpha = cv2.resize(alpha, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
-        return alpha
+        input_name = sess.get_inputs()[0].name
+        pred = sess.run(None, {input_name: inp})[0][0, 0]
+        p_min, p_max = float(pred.min()), float(pred.max())
+        if p_max - p_min < 1e-6:
+            return None
+        prob = ((pred - p_min) / (p_max - p_min)).astype(np.float32)
+        alpha = cv2.resize(prob, (orig_w, orig_h), interpolation=cv2.INTER_CUBIC)
+        return np.clip(alpha, 0.0, 1.0)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("rembg matte extraction failed, falling back to GrabCut: %s", exc)
+        logger.debug("ONNX portrait matte extraction failed, falling back to GrabCut: %s", exc)
         return None
 
 
@@ -92,18 +145,34 @@ def _extract_matte_grabcut(bgr: np.ndarray) -> np.ndarray:
     return cv2.GaussianBlur(alpha, (9, 9), 0)
 
 
-def _refine_alpha_edge(alpha: np.ndarray) -> np.ndarray:
-    """Smooth segmentation edges, drop stray background fragments, and trim outer halo."""
+def _guided_filter_alpha(guide_bgr: np.ndarray, p: np.ndarray, radius: int = 3, eps: float = 2e-5) -> np.ndarray:
+    """Fast O(N) edge-aware Guided Filter aligning soft alpha matte tightly onto image edges."""
+    I = cv2.cvtColor(guide_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+    p = p.astype(np.float32)
+    k = (2 * radius + 1, 2 * radius + 1)
+
+    mean_I = cv2.boxFilter(I, cv2.CV_32F, k)
+    mean_p = cv2.boxFilter(p, cv2.CV_32F, k)
+    mean_Ip = cv2.boxFilter(I * p, cv2.CV_32F, k)
+    cov_Ip = mean_Ip - mean_I * mean_p
+
+    mean_II = cv2.boxFilter(I * I, cv2.CV_32F, k)
+    var_I = mean_II - mean_I * mean_I
+
+    a = cov_Ip / (var_I + eps)
+    b = mean_p - a * mean_I
+    mean_a = cv2.boxFilter(a, cv2.CV_32F, k)
+    mean_b = cv2.boxFilter(b, cv2.CV_32F, k)
+    return np.clip(mean_a * I + mean_b, 0.0, 1.0)
+
+
+def _refine_alpha_edge(alpha: np.ndarray, guide_bgr: np.ndarray | None = None) -> np.ndarray:
+    """Keep dominant central subject, align mask with hair/cloth edges via Guided Filter, and drop halo aura."""
     alpha = np.clip(alpha, 0.0, 1.0).astype(np.float32)
     h, w = alpha.shape
-    k = max(3, (min(h, w) // 180) | 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-    bin_mask = (alpha > 0.50).astype(np.uint8) * 255
-    cleaned = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, kernel, iterations=1)
-    cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, kernel, iterations=1)
 
-    # Keep the dominant central portrait component to drop unrelated side/background fragments
-    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats((cleaned > 0).astype(np.uint8))
+    bin_mask = (alpha > 0.45).astype(np.uint8)
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(bin_mask)
     if num_labels > 2:
         cx, cy = w * 0.5, h * 0.52
         best_lbl = 1
@@ -112,23 +181,26 @@ def _refine_alpha_edge(alpha: np.ndarray) -> np.ndarray:
             area = float(stats[lbl, cv2.CC_STAT_AREA])
             dx = (centroids[lbl][0] - cx) / max(1.0, w)
             dy = (centroids[lbl][1] - cy) / max(1.0, h)
-            dist_penalty = 1.0 + 3.0 * (dx * dx + dy * dy)
-            score = area / dist_penalty
+            score = area / (1.0 + 3.0 * (dx * dx + dy * dy))
             if score > best_score:
                 best_score = score
                 best_lbl = lbl
         keep_mask = (labels == best_lbl).astype(np.float32)
-        cleaned = (keep_mask * 255).astype(np.uint8)
-        alpha = alpha * cv2.dilate(keep_mask, kernel, iterations=2)
+        ker_c = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(5, (min(h, w) // 85) | 1),) * 2)
+        alpha = alpha * cv2.dilate(keep_mask, ker_c, iterations=2)
 
-    # Trim 1px outer rim where dark background often clings, then soft-feather cleanly
+    if guide_bgr is not None and guide_bgr.shape[:2] == (h, w):
+        rad = max(2, min(4, min(h, w) // 110))
+        gf = _guided_filter_alpha(guide_bgr, alpha, radius=rad, eps=2e-5)
+        alpha = np.clip((gf - 0.18) / 0.74, 0.0, 1.0).astype(np.float32)
+    else:
+        alpha = np.clip((alpha - 0.16) / 0.76, 0.0, 1.0).astype(np.float32)
+
     erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    trimmed = cv2.erode(cleaned, erode_k, iterations=1)
-    soft = cv2.GaussianBlur(trimmed.astype(np.float32) / 255.0, (5, 5), 0.9)
-    alpha_tight = cv2.erode(alpha, erode_k, iterations=1)
-    refined = 0.50 * alpha_tight + 0.50 * soft
-    refined = np.where(refined < 0.08, 0.0, refined)
-    refined = np.where(refined > 0.94, 1.0, refined)
+    alpha_er = cv2.erode(alpha, erode_k, iterations=1)
+    refined = np.where(alpha > 0.92, alpha, 0.35 * alpha + 0.65 * alpha_er)
+    refined = np.where(refined < 0.06, 0.0, refined)
+    refined = np.where(refined > 0.96, 1.0, refined)
     return np.clip(refined, 0.0, 1.0).astype(np.float32)
 
 
@@ -137,28 +209,27 @@ def extract_portrait_matte(
     use_rembg: bool = True,
     decontaminate: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Extract soft alpha matte [0..1] and (optionally) edge-decontaminated foreground BGR."""
+    """Extract sharp hair-aware alpha matte [0..1] and edge-decontaminated foreground BGR."""
     alpha = _extract_matte_rembg(bgr) if use_rembg else None
     if alpha is None:
         alpha = _extract_matte_grabcut(bgr)
 
-    alpha = _refine_alpha_edge(alpha)
+    alpha = _refine_alpha_edge(alpha, guide_bgr=bgr)
 
     if not decontaminate:
         return bgr, alpha
 
-    # Erode sure_fg by 2px so color estimation NEVER samples dark outer background rim
-    erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    sure_fg = cv2.erode((alpha >= 0.90).astype(np.float32), erode_k, iterations=1)
+    erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    sure_fg = cv2.erode((alpha >= 0.94).astype(np.float32), erode_k, iterations=1)
     if float(sure_fg.sum()) >= 50.0:
         fg_f = bgr.astype(np.float32)
-        k = max(7, (min(bgr.shape[:2]) // 45) | 1)
+        k = max(5, (min(bgr.shape[:2]) // 65) | 1)
         num = cv2.GaussianBlur(fg_f * sure_fg[:, :, None], (k, k), 0)
         den = cv2.GaussianBlur(sure_fg, (k, k), 0)[:, :, None]
         est_fg = np.where(den > 1e-3, num / np.maximum(den, 1e-3), fg_f)
-        in_edge = ((alpha > 0.06) & (alpha < 0.90)).astype(np.float32)
-        edge_w = (np.clip((0.90 - alpha) / 0.65, 0.0, 1.0) * in_edge)[:, :, None]
-        fg_clean = np.clip(fg_f * (1.0 - edge_w) + est_fg * edge_w, 0, 255).astype(np.uint8)
+        edge_w = np.clip((0.92 - alpha) / 0.55, 0.0, 1.0) * (alpha > 0.04).astype(np.float32)
+        w3 = edge_w[:, :, None]
+        fg_clean = np.clip(fg_f * (1.0 - w3) + est_fg * w3, 0, 255).astype(np.uint8)
     else:
         fg_clean = bgr.copy()
 
@@ -200,35 +271,27 @@ def harmonize_subject_for_studio(
         b_med = float(np.median(b_ch[fg_mask]))
         a_med = float(np.median(a_ch[fg_mask]))
 
-    # 2. Gentle daylight white-balance shift (preserve healthy skin warmth ~138-140 in Lab B)
-    # Only cool down strong indoor yellow/orange bulb casts (b_med > 144) or strong green/red cast
-    target_b_ceiling = 140.0 if bg_mode == PassportBgMode.WHITE else 142.0
-    if b_med > target_b_ceiling:
-        shift_b = min(13.0, (b_med - target_b_ceiling) * 0.55)
+    # 1. Neutralize ONLY extreme indoor bulb casts, preserving healthy natural skin warmth
+    if b_med > 147.0:
+        shift_b = min(8.0, (b_med - 144.0) * 0.45)
         b_ch = np.clip(b_ch - shift_b, 0.0, 255.0)
-    elif b_med < 123.0:
-        # Counteract overly cool/blue indoor shade
-        shift_b = min(8.0, (125.0 - b_med) * 0.45)
+    elif b_med < 122.0:
+        shift_b = min(6.0, (124.0 - b_med) * 0.40)
         b_ch = np.clip(b_ch + shift_b, 0.0, 255.0)
 
-    if abs(a_med - 134.0) > 8.0:
-        shift_a = float(np.clip((a_med - 134.0) * 0.35, -5.0, 5.0))
+    if abs(a_med - 134.0) > 10.0:
+        shift_a = float(np.clip((a_med - 134.0) * 0.30, -4.0, 4.0))
         a_ch = np.clip(a_ch - shift_a, 0.0, 255.0)
 
-    # 3. Studio Softbox Fill-Light (lift dim shadows toward studio target L ~ 162)
-    target_l = 164.0 if bg_mode == PassportBgMode.WHITE else 158.0
-    if l_med < target_l - 8.0:
-        # Smooth shadow-weighted boost: lifts dark/midtone face pixels more than highlights
-        ratio = min(1.38, target_l / max(60.0, l_med))
-        gamma = max(0.74, 1.0 / math.sqrt(ratio))
+    # 2. Lift shadows ONLY when face is genuinely underexposed (< 130 L*); never lighten normal skin
+    if l_med < 130.0:
+        ratio = min(1.24, 134.0 / max(62.0, l_med))
+        gamma = max(0.80, 1.0 / math.sqrt(ratio))
         l_norm = np.clip(l_ch / 255.0, 0.0, 1.0)
         l_lifted = (l_norm ** gamma) * 255.0
-        l_ch = np.clip(0.75 * l_lifted + 0.25 * l_ch, 0.0, 255.0)
-    elif l_med > 205.0:
-        # Slightly recover overexposed bright face highlights against white bg
-        l_ch = np.clip(l_ch * 0.94, 0.0, 255.0)
+        l_ch = np.clip(0.55 * l_lifted + 0.45 * l_ch, 0.0, 255.0)
 
-    # 4. Crisp natural studio look without waxy skin blurring
+    # 3. Crisp natural studio look without waxy skin blurring
     merged = cv2.merge([np.clip(l_ch, 0, 255).astype(np.uint8), np.clip(a_ch, 0, 255).astype(np.uint8), np.clip(b_ch, 0, 255).astype(np.uint8)])
     harmonized = cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
     return harmonized
@@ -239,9 +302,9 @@ def composite_onto_studio_bg(
     alpha: np.ndarray,
     bg_bgr: tuple[int, int, int],
 ) -> np.ndarray:
-    """Composite foreground onto studio backdrop cleanly without glowing halos."""
-    alpha_soft = cv2.GaussianBlur(alpha, (3, 3), 0.7)
-    alpha_3 = alpha_soft[:, :, None]
+    """Composite foreground onto studio backdrop cleanly with minimal 1px subpixel anti-aliasing."""
+    alpha_soft = cv2.GaussianBlur(alpha, (3, 3), 0.45)
+    alpha_3 = np.clip(alpha_soft, 0.0, 1.0)[:, :, None]
 
     fg_f = fg_bgr.astype(np.float32)
     bg_f = np.full_like(fg_f, bg_bgr, dtype=np.float32)
@@ -256,112 +319,31 @@ def align_head_and_shoulders(
     eye_roll_deg: float = 0.0,
     eye_center: tuple[float, float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    """Level head roll using eye landmarks and gently level uneven shoulders below the neck."""
+    """Correct only mild genuine head roll (2..10 deg); never distorts shoulders or anatomy."""
+    if eye_center is None or not (2.0 <= abs(eye_roll_deg) <= 14.0):
+        return bgr, alpha
+
     h, w = bgr.shape[:2]
-    out_bgr = bgr
-    out_alpha = alpha
-
-    # Step 1: Eye-line roll correction (keep natural <= 12 deg)
-    if eye_center is not None and 1.0 <= abs(eye_roll_deg) <= 16.0:
-        corr_deg = float(np.clip(eye_roll_deg, -12.0, 12.0))
-        rot_m = cv2.getRotationMatrix2D(eye_center, corr_deg, 1.0)
-        out_bgr = cv2.warpAffine(
-            out_bgr,
-            rot_m,
-            (w, h),
-            flags=cv2.INTER_LANCZOS4,
-            borderMode=cv2.BORDER_REPLICATE,
-        )
-        if out_alpha is not None:
-            out_alpha = cv2.warpAffine(
-                out_alpha,
-                rot_m,
-                (w, h),
-                flags=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_CONSTANT,
-                borderValue=0.0,
-            )
-
-    # Step 2: Symmetric shoulder leveling below the neck using foreground alpha contour
-    if out_alpha is None or face_box is None:
-        return out_bgr, out_alpha
-
-    fx, fy, fw, fh = face_box
-    face_cx = fx + fw * 0.5
-    y_neck = int(round(fy + fh * 1.15))
-    y_scan_end = min(h - 2, int(round(fy + fh * 2.35)))
-    if y_scan_end - y_neck < max(18, round(fh * 0.30)):
-        return out_bgr, out_alpha
-
-    fg_bin = out_alpha > 0.50
-
-    def _shoulder_top_y(x_start: int, x_end: int) -> float | None:
-        xs = max(0, min(w - 1, x_start))
-        xe = max(xs + 1, min(w, x_end))
-        if xe - xs < 4:
-            return None
-        tops: list[int] = []
-        for x in range(xs, xe):
-            col = fg_bin[y_neck:y_scan_end, x]
-            hits = np.flatnonzero(col)
-            if hits.size > 0:
-                tops.append(y_neck + int(hits[0]))
-        if len(tops) < max(4, (xe - xs) // 3):
-            return None
-        return float(np.median(tops))
-
-    y_left = _shoulder_top_y(round(face_cx - fw * 1.35), round(face_cx - fw * 0.55))
-    y_right = _shoulder_top_y(round(face_cx + fw * 0.55), round(face_cx + fw * 1.35))
-
-    if y_left is None or y_right is None:
-        return out_bgr, out_alpha
-
-    diff = abs(y_left - y_right)
-    # Only correct meaningful shoulder tilt (4px to 35% of face height)
-    if diff < 4.0 or diff > fh * 0.38:
-        return out_bgr, out_alpha
-
-    y_mid = 0.5 * (y_left + y_right)
-    max_shift = fh * 0.16
-    dy_left = float(np.clip(y_mid - y_left, -max_shift, max_shift))
-    dy_right = float(np.clip(y_mid - y_right, -max_shift, max_shift))
-
-    # Build smooth C1 displacement field: 0 above y_neck, ramping smoothly onto left/right shoulders
-    y_coords = np.arange(h, dtype=np.float32)[:, None]
-    x_coords = np.arange(w, dtype=np.float32)[None, :]
-
-    ramp_span = max(12.0, float(fh) * 0.45)
-    t_y = np.clip((y_coords - float(y_neck)) / ramp_span, 0.0, 1.0)
-    w_y = t_y * t_y * (3.0 - 2.0 * t_y)  # Smoothstep: 0 at neck, 1 at shoulders
-
-    shoulder_span = max(20.0, float(fw) * 1.05)
-    t_left = np.clip((face_cx - float(fw) * 0.25 - x_coords) / shoulder_span, 0.0, 1.0)
-    w_left = t_left * t_left * (3.0 - 2.0 * t_left)
-
-    t_right = np.clip((x_coords - (face_cx + float(fw) * 0.25)) / shoulder_span, 0.0, 1.0)
-    w_right = t_right * t_right * (3.0 - 2.0 * t_right)
-
-    # Note: in cv2.remap, dest(x,y) samples src(x, y - disp_y) to shift pixels downward/upward by +disp_y
-    disp_y = w_y * (w_left * dy_left + w_right * dy_right)
-    map_x = np.broadcast_to(x_coords, (h, w)).astype(np.float32)
-    map_y = np.clip(y_coords - disp_y, 0.0, h - 1.0).astype(np.float32)
-
-    warped_bgr = cv2.remap(
-        out_bgr,
-        map_x,
-        map_y,
-        interpolation=cv2.INTER_CUBIC,
+    corr_deg = float(np.clip(eye_roll_deg, -10.0, 10.0))
+    rot_m = cv2.getRotationMatrix2D(eye_center, corr_deg, 1.0)
+    out_bgr = cv2.warpAffine(
+        bgr,
+        rot_m,
+        (w, h),
+        flags=cv2.INTER_LANCZOS4,
         borderMode=cv2.BORDER_REPLICATE,
     )
-    warped_alpha = cv2.remap(
-        out_alpha,
-        map_x,
-        map_y,
-        interpolation=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=0.0,
-    )
-    return warped_bgr, np.clip(warped_alpha, 0.0, 1.0).astype(np.float32)
+    out_alpha = alpha
+    if out_alpha is not None:
+        out_alpha = cv2.warpAffine(
+            out_alpha,
+            rot_m,
+            (w, h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        out_alpha = np.clip(out_alpha, 0.0, 1.0).astype(np.float32)
+    return out_bgr, out_alpha
 
 
 def _render_attire_template(style: AttireStyle, width: int, height: int) -> np.ndarray:

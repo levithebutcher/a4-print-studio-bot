@@ -360,7 +360,7 @@ def _create_passport_studio_composite(
     ph, pw = single_bgr.shape[:2]
     max_pw = left_w - 56
     max_ph = target_h - header_h - 52
-    scale = min(max_pw / max(1, pw), max_ph / max(1, ph))
+    scale = min(1.6, max_pw / max(1, pw), max_ph / max(1, ph))
     rw, rh = max(1, round(pw * scale)), max(1, round(ph * scale))
     portrait_res = cv2.resize(
         single_bgr,

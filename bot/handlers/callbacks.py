@@ -92,7 +92,7 @@ async def cb_select_mode(
 
     prompts = {
         JobMode.ID_CARD: "🪪 <b>ID Card Mode Ready</b>\n<blockquote>Send the Front photo (or Front + Back together, or an e-Aadhaar PDF).</blockquote>",
-        JobMode.PASSPORT_PHOTO: "🖼️ <b>Photo Print Sheet Studio Ready</b>\n<blockquote>Send a portrait photo — I will auto-level shoulders, match lighting, and build an editable A4 sheet.</blockquote>",
+        JobMode.PASSPORT_PHOTO: "🖼️ <b>Photo Print Sheet Studio Ready</b>\n<blockquote>Send a portrait photo — I will frame it cleanly for passport/visa &amp; build an editable A4 sheet.</blockquote>",
         JobMode.DOCUMENT: "📄 <b>Document Scan Mode Ready</b>\n<blockquote>Send document photos or a PDF to deskew, remove shadows &amp; fit A4 cleanly.</blockquote>",
         JobMode.BATCH_SHEET: "📦 <b>Batch Sheet Mode Ready</b>\n<blockquote>Send multiple cards (one by one or as an album) to pack up to 8 per A4 page.</blockquote>",
     }
@@ -330,8 +330,8 @@ async def cb_passport_controls(
             elif val in {"35x45", "51x51", "25x35", "35x35"} and session.photo_fit_mode == PhotoFitMode.FIT_WHOLE:
                 # Keep user's explicit choice unless coming from large print? Leave as user chose!
                 pass
-            updated = await asyncio.to_thread(reprocess_existing_asset_sync, session.assets[0], session)
-            session.assets[0] = updated
+            updated = await asyncio.to_thread(reprocess_existing_asset_sync, session.assets[-1], session)
+            session.assets[-1] = updated
         elif key == "pp_cnt":
             session.passport_count = int(val)
         elif key == "pp_bg":
@@ -339,11 +339,11 @@ async def cb_passport_controls(
             session.passport_bg = bg
             updated = await asyncio.to_thread(
                 reprocess_existing_asset_sync,
-                session.assets[0],
+                session.assets[-1],
                 session,
                 passport_bg=bg,
             )
-            session.assets[0] = updated
+            session.assets[-1] = updated
 
         session.touch()
         await send_or_update_preview(
@@ -425,13 +425,7 @@ async def cb_photo_studio_edit(
         elif action == "align":
             session.align_pose = not session.align_pose
         elif action == "attire":
-            cycle = [
-                AttireStyle.NONE,
-                AttireStyle.BLACK_BLAZER,
-                AttireStyle.NAVY_BLAZER,
-                AttireStyle.WHITE_SHIRT,
-            ]
-            session.attire_style = cycle[(cycle.index(session.attire_style) + 1) % len(cycle)]
+            session.attire_style = AttireStyle.NONE
         elif action == "reset":
             session.photo_zoom = 1.0
             session.photo_pan_x = 0.0

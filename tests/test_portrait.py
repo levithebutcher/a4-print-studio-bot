@@ -43,16 +43,16 @@ def test_passport_background_replacement_runs_cleanly_offline(monkeypatch: pytes
 
 
 def test_studio_harmonization_lifts_dim_yellow_face_for_white_bg() -> None:
-    # Simulate dim warm indoor portrait (low L, high yellow B channel)
-    fg = np.full((300, 240, 3), (65, 95, 130), dtype=np.uint8)
+    # Simulate genuinely underexposed & warm tungsten indoor portrait (L < 130, yellow B > 147)
+    fg = np.full((300, 240, 3), (35, 72, 125), dtype=np.uint8)
     alpha = np.ones((300, 240), dtype=np.float32)
     face_box = (70, 50, 100, 120)
 
     out = harmonize_subject_for_studio(fg, alpha, face_box=face_box, bg_mode=PassportBgMode.WHITE)
     lab_in = cv2.cvtColor(fg, cv2.COLOR_BGR2LAB)
     lab_out = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
-    # Luminance lifted toward studio target & yellow cast reduced
-    assert float(lab_out[:, :, 0].mean()) > float(lab_in[:, :, 0].mean()) + 8.0
+    # Luminance lifted gently & extreme yellow cast reduced
+    assert float(lab_out[:, :, 0].mean()) > float(lab_in[:, :, 0].mean()) + 4.0
     assert float(lab_out[:, :, 2].mean()) < float(lab_in[:, :, 2].mean())
 
 
@@ -75,40 +75,34 @@ def test_bg_original_never_creates_edge_halo(monkeypatch: pytest.MonkeyPatch) ->
     assert float(res.bgr[20, 20].max()) < 65.0
 
 
-def test_shoulder_leveling_balances_uneven_shoulders_preserving_face() -> None:
-    h, w = 480, 400
-    bgr = np.full((h, w, 3), (240, 240, 240), dtype=np.uint8)
-    alpha = np.zeros((h, w), dtype=np.float32)
+def test_eye_roll_leveling_preserves_face_without_shoulder_distortion(monkeypatch: pytest.MonkeyPatch) -> None:
+    import bot.vision.studio as studio_mod
 
-    # Head centered at (200, 140), box (150, 80, 100, 120)
+    called = {"rembg": False}
+
+    def _fail_if_called(bgr):
+        called["rembg"] = True
+        return None
+
+    monkeypatch.setattr(studio_mod, "_extract_matte_rembg", _fail_if_called)
+
+    # BG=ORIGINAL must NEVER invoke neural segmentation
+    img = np.full((480, 400, 3), (120, 130, 140), dtype=np.uint8)
+    res_orig = frame_passport_photo(img, PASSPORT_35X45, bg_mode=PassportBgMode.ORIGINAL, align_pose=True)
+    assert called["rembg"] is False
+    assert res_orig.bgr.shape[0] > 0
+
+    # Mild eye-roll (5 deg) rotates cleanly while tiny roll (< 2 deg) leaves pixels untouched
+    alpha = np.ones((480, 400), dtype=np.float32)
     face_box = (150, 80, 100, 120)
-    cv2.ellipse(alpha, (200, 140), (48, 60), 0, 0, 360, 1.0, -1)
-    cv2.ellipse(bgr, (200, 140), (48, 60), 0, 0, 360, (170, 190, 215), -1)
+    unchanged_bgr, _ = align_head_and_shoulders(img, alpha, face_box=face_box, eye_roll_deg=1.0, eye_center=(200.0, 130.0))
+    assert np.array_equal(unchanged_bgr, img)
 
-    # Uneven shoulders below neck: left shoulder higher (y=250), right shoulder lower (y=290)
-    pts = np.array([[75, 250], [200, 240], [325, 290], [340, 479], [60, 479]], np.int32)
-    cv2.fillPoly(alpha, [pts], 1.0)
-    cv2.fillPoly(bgr, [pts], (60, 70, 100))
-
-    aligned_bgr, aligned_alpha = align_head_and_shoulders(bgr, alpha, face_box=face_box)
-    assert aligned_alpha is not None
-
-    # Measure left vs right shoulder top y after leveling
-    def _top_y(a: np.ndarray, x0: int, x1: int) -> float:
-        ys = [int(np.flatnonzero(a[215:, x] > 0.5)[0]) + 215 for x in range(x0, x1) if np.any(a[215:, x] > 0.5)]
-        return float(np.median(ys))
-
-    y_l_before = _top_y(alpha, 85, 135)
-    y_r_before = _top_y(alpha, 265, 315)
-    y_l_after = _top_y(aligned_alpha, 85, 135)
-    y_r_after = _top_y(aligned_alpha, 265, 315)
-
-    assert abs(y_l_after - y_r_after) < abs(y_l_before - y_r_before) - 8.0
-    # Face region above neck remains unchanged
-    assert np.array_equal(aligned_bgr[85:185, 165:235], bgr[85:185, 165:235])
+    rotated_bgr, rotated_a = align_head_and_shoulders(img, alpha, face_box=face_box, eye_roll_deg=5.0, eye_center=(200.0, 130.0))
+    assert rotated_a is not None and rotated_bgr.shape == img.shape
 
 
-def test_formal_attire_overlay_and_pymatting_decontamination(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_guided_edge_decontamination_and_legacy_attire(monkeypatch: pytest.MonkeyPatch) -> None:
     import bot.vision.studio as studio_mod
 
     monkeypatch.setattr(studio_mod, "_extract_matte_rembg", lambda bgr: None)
@@ -118,7 +112,6 @@ def test_formal_attire_overlay_and_pymatting_decontamination(monkeypatch: pytest
 
     face_box = (125, 70, 100, 120)
     suited = overlay_formal_attire(img, face_box=face_box, attire_style=AttireStyle.BLACK_BLAZER)
-    # Suit dark coat pixels applied near bottom left shoulder area, face untouched
     assert float(suited[360, 80].mean()) < 70.0
     assert np.array_equal(suited[80:160, 140:210], img[80:160, 140:210])
 

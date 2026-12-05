@@ -190,8 +190,8 @@ def _compute_crop_rect(
     if fit_mode == PhotoFitMode.AUTO_FACE and face_obs is not None:
         fx, fy, fw, fh = face_obs.box
         eye_cx, eye_cy = face_obs.eye_center
-        # YuNet box covers brow-to-chin (~72% of full head); 0.34-0.36 includes full hair + both shoulders
-        head_ratio = 0.32 if abs(target_aspect - 1.0) < 0.08 else 0.35
+        # YuNet box covers brow-to-chin (~72% of full head); 0.31-0.34 includes full hair + both shoulders cleanly
+        head_ratio = 0.31 if abs(target_aspect - 1.0) < 0.08 else 0.34
         ideal_h = max(float(fh) / head_ratio, float(fh) + 28.0)
         base_h = min(max_crop_h, ideal_h)
 
@@ -200,7 +200,7 @@ def _compute_crop_rect(
         crop_h = min(h_img, round(crop_w / target_aspect))
 
         cx = eye_cx + pan_x * crop_w
-        y_target = eye_cy - crop_h * 0.38 + pan_y * crop_h
+        y_target = eye_cy - crop_h * 0.39 + pan_y * crop_h
         x0 = max(0, min(w_img - crop_w, round(cx - crop_w * 0.5)))
         y0 = max(0, min(h_img - crop_h, round(y_target)))
         return x0, y0, x0 + crop_w, y0 + crop_h, False
@@ -315,54 +315,50 @@ def frame_passport_photo(
 
     face_obs = detect_primary_face(bgr)
     face_detected = face_obs is not None
-
-    # Pre-crop a generous upper-body ROI around the primary person before running matting
-    # when a face is detected in a wide/full-body/crowded photo, giving 4-5x sharper hair/shoulder edges.
     work_input = bgr
+
+    # 1. Gentle eye-roll leveling on full image BEFORE ROI crop & segmentation (prevents border wedges)
+    if align_pose and face_obs is not None and 2.0 <= abs(face_obs.eye_roll_deg) <= 14.0:
+        work_input, _ = align_head_and_shoulders(
+            work_input,
+            None,
+            face_box=face_obs.box,
+            eye_roll_deg=face_obs.eye_roll_deg,
+            eye_center=face_obs.eye_center,
+        )
+        face_obs = detect_primary_face(work_input) or face_obs
+
+    # 2. Pre-crop generous upper-body ROI when face is small in a wide/crowded photo
     if face_obs is not None and fit_mode == PhotoFitMode.AUTO_FACE:
-        h_full, w_full = bgr.shape[:2]
+        h_full, w_full = work_input.shape[:2]
         fx, fy, fw, fh = face_obs.box
         if w_full > fw * 4.5 or h_full > fh * 5.0:
             roi_h = min(h_full, round(fh * 4.2))
             roi_w = min(w_full, round(roi_h * max(1.15, target_aspect * 1.45)))
             rx0 = max(0, min(w_full - roi_w, round((fx + fw * 0.5) - roi_w * 0.5)))
             ry0 = max(0, min(h_full - roi_h, round(fy - fh * 1.15)))
-            work_input = bgr[ry0 : ry0 + roi_h, rx0 : rx0 + roi_w]
-            new_obs = detect_primary_face(work_input)
-            if new_obs is not None:
-                face_obs = new_obs
+            work_input = work_input[ry0 : ry0 + roi_h, rx0 : rx0 + roi_w]
+            face_obs = FaceObservation(
+                box=(fx - rx0, fy - ry0, fw, fh),
+                eye_center=(face_obs.eye_center[0] - rx0, face_obs.eye_center[1] - ry0),
+                eye_roll_deg=face_obs.eye_roll_deg,
+            )
 
-    need_matte = (bg_mode != PassportBgMode.ORIGINAL) or (align_pose and face_detected)
+    # 3. Extract matte ONLY when actually replacing background (zero segmentation cost on BG=Original!)
     fg_bgr = work_input
     alpha: np.ndarray | None = None
-
-    if need_matte:
+    if bg_mode != PassportBgMode.ORIGINAL:
         fg_bgr, alpha = extract_portrait_matte(
             work_input,
             use_rembg=True,
-            decontaminate=(bg_mode != PassportBgMode.ORIGINAL),
+            decontaminate=True,
         )
 
-    # 1. Eye-roll & symmetric shoulder leveling
-    if align_pose and face_obs is not None:
-        fg_bgr, alpha = align_head_and_shoulders(
-            fg_bgr,
-            alpha,
-            face_box=face_obs.box,
-            eye_roll_deg=face_obs.eye_roll_deg,
-            eye_center=face_obs.eye_center,
-        )
-        new_obs = detect_primary_face(fg_bgr)
-        if new_obs is not None:
-            face_obs = new_obs
-
-    # 2. Studio lighting & white-balance harmonization ONLY when replacing background
-    # (keeps BG=Original crisp and unaltered)
-    if studio_enhance and bg_mode != PassportBgMode.ORIGINAL:
-        eff_alpha = alpha if alpha is not None else np.ones(fg_bgr.shape[:2], dtype=np.float32)
+    # 4. Gentle skin-tone-respecting exposure & WB balancing ONLY on replaced studio background
+    if studio_enhance and bg_mode != PassportBgMode.ORIGINAL and alpha is not None:
         fg_bgr = harmonize_subject_for_studio(
             fg_bgr,
-            eff_alpha,
+            alpha,
             face_box=face_obs.box if face_obs else None,
             bg_mode=bg_mode,
         )

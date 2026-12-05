@@ -27,11 +27,11 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
     await try_react(message, "👋")
     await message.answer(
         "✨ <b>PrintReady Studio • Pro Document &amp; Photo Bot</b>\n"
-        "<blockquote>Send any <b>photo, album (Front + Back), or PDF</b> — I automatically level shoulders, match studio skin lighting, "
+        "<blockquote>Send any <b>photo, album (Front + Back), or PDF</b> — I automatically level mild tilt, balance lighting, "
         "deskew ID cards, and export millimeter-accurate A4 sheets or exam portal files.</blockquote>\n"
         "<blockquote expandable>⚡ <b>Quick Capabilities</b>\n"
         "• <b>🪪 ID Card Sheet:</b> Aadhaar, PAN, DL, Voter, ATM at exact 85.6×54 mm on A4\n"
-        "• <b>🖼️ Photo Print Sheet:</b> Passport 35×45 mm, 2×2\", Stamp with auto-symmetry &amp; natural lighting\n"
+        "• <b>🖼️ Photo Print Sheet:</b> Passport 35×45 mm, 2×2\", Stamp with crisp studio backdrop &amp; natural tones\n"
         "• <b>📝 Govt Exam &amp; Forms:</b> UPSC, SSC, IBPS, NEET, RRB, GATE, PAN in exact px &amp; KB\n"
         "• <b>✍️ Signature Cleaner &amp; Doc Scan:</b> Shadow removal, pure white ink &amp; A4 fit\n"
         "• <b>🔒 Zero-Retention Privacy:</b> Auto-wiping temp workspace + 1-tap chat cleanup</blockquote>\n"
@@ -67,8 +67,8 @@ async def cmd_passport_mode(
     sess = session_mgr.create_session(message.chat.id, mode=JobMode.PASSPORT_PHOTO)
     sent = await message.answer(
         "🖼️ <b>Photo Print Sheet Studio Ready</b>\n"
-        "<blockquote>Send a portrait photo — I will auto-level shoulders, match lighting to studio white/blue, "
-        "and build an interactive close-up + A4 sheet preview.</blockquote>"
+        "<blockquote>Send a portrait photo — I will frame your head &amp; shoulders cleanly, keep your natural likeness, "
+        "and build an editable close-up + A4 sheet preview.</blockquote>"
     )
     track_ephemeral(sess, sent)
 

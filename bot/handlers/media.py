@@ -80,7 +80,7 @@ async def _ingest_images_into_session(
 
         await cleanup_ephemeral_messages(bot, chat_id, session)
         status_hint = {
-            JobMode.PASSPORT_PHOTO: "Detecting face &amp; shoulders, balancing studio light...",
+            JobMode.PASSPORT_PHOTO: "Framing portrait &amp; preparing studio preview...",
             JobMode.FORM_UPLOAD: "Formatting exact portal dimensions &amp; KB target...",
             JobMode.DOCUMENT: "Deskewing page &amp; removing shadows...",
             JobMode.BATCH_SHEET: "Auto-cropping card to 85.6×54 mm &amp; packing sheet...",

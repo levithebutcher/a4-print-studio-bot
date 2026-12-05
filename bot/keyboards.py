@@ -240,20 +240,13 @@ def session_editor_keyboard(session: PrintSession, prefs: UserPreferences) -> In
         kb.add(_btn(strip_lbl, "ped:strip", ButtonStyle.PRIMARY if session.photo_name_date else None))
         kb.add(_btn("↺ Reset", "ped:reset"))
 
-        attire_lbl = {
-            AttireStyle.NONE: "👔 Suit: Off",
-            AttireStyle.BLACK_BLAZER: "👔 Suit: Black",
-            AttireStyle.NAVY_BLAZER: "👔 Suit: Navy",
-            AttireStyle.WHITE_SHIRT: "👔 White Shirt",
-        }[session.attire_style]
-        kb.add(_btn(f"✨ Studio: {'On' if session.studio_enhance else 'Off'}", "ped:studio"))
-        kb.add(_btn(f"⚖️ Align: {'On' if session.align_pose else 'Off'}", "ped:align"))
-        kb.add(_btn(attire_lbl, "ped:attire", ButtonStyle.PRIMARY if session.attire_style != AttireStyle.NONE else None))
+        kb.add(_btn(f"✨ Light Fix: {'On' if session.studio_enhance else 'Off'}", "ped:studio"))
+        kb.add(_btn(f"🧭 Level Tilt: {'On' if session.align_pose else 'Off'}", "ped:align"))
 
         kb.add(_btn(f"✂️ {_cut_label(cur_cut)}", "act:cut_cycle"))
         kb.add(_btn("🗑️ Wipe", "act:wipe", ButtonStyle.DANGER))
 
-        kb.adjust(3, 3, 5, cnt_row_len, 4, 6, 5, 3, 2)
+        kb.adjust(3, 3, 5, cnt_row_len, 4, 6, 5, 2, 2)
         return kb.as_markup()
 
     if session.mode == JobMode.FORM_UPLOAD:
@@ -341,16 +334,9 @@ def session_editor_keyboard(session: PrintSession, prefs: UserPreferences) -> In
             kb.add(_btn("↺ Reset", "ped:reset"))
             row_sizes.append(5 if slot_spec.allow_name_date_strip else 4)
 
-            attire_lbl = {
-                AttireStyle.NONE: "👔 Suit: Off",
-                AttireStyle.BLACK_BLAZER: "👔 Suit: Black",
-                AttireStyle.NAVY_BLAZER: "👔 Suit: Navy",
-                AttireStyle.WHITE_SHIRT: "👔 White Shirt",
-            }[session.attire_style]
-            kb.add(_btn(f"✨ Studio: {'On' if session.studio_enhance else 'Off'}", "ped:studio"))
-            kb.add(_btn(f"⚖️ Align: {'On' if session.align_pose else 'Off'}", "ped:align"))
-            kb.add(_btn(attire_lbl, "ped:attire", ButtonStyle.PRIMARY if session.attire_style != AttireStyle.NONE else None))
-            row_sizes.append(3)
+            kb.add(_btn(f"✨ Light Fix: {'On' if session.studio_enhance else 'Off'}", "ped:studio"))
+            kb.add(_btn(f"🧭 Level Tilt: {'On' if session.align_pose else 'Off'}", "ped:align"))
+            row_sizes.append(2)
 
         kb.add(_btn("🖼️ A4 Print Sheet", "act:to_sheet", ButtonStyle.PRIMARY))
         kb.add(_btn("🗑️ Wipe", "act:wipe", ButtonStyle.DANGER))
