@@ -19,13 +19,15 @@ _REMBG_LOCK = threading.Lock()
 
 
 def _select_rembg_model_name() -> str:
-    """Prefer birefnet-portrait if already cached locally, else fast u2net_human_seg."""
-    rembg_dir = Path.home() / ".rembg" / "models" / "birefnet-portrait"
-    if rembg_dir.exists() and any(rembg_dir.glob("*.onnx")):
-        return "birefnet-portrait"
+    """Prefer high-precision portrait/general models if cached, else fast u2net_human_seg."""
+    rembg_root = Path.home() / ".rembg" / "models"
     u2net_home = Path.home() / ".u2net"
-    if (u2net_home / "birefnet-portrait.onnx").exists():
-        return "birefnet-portrait"
+    for name in ("birefnet-portrait", "birefnet-general-lite"):
+        d = rembg_root / name
+        if d.exists() and any(d.glob("*.onnx")):
+            return name
+        if (u2net_home / f"{name}.onnx").exists():
+            return name
     return "u2net_human_seg"
 
 
@@ -84,25 +86,52 @@ def _extract_matte_grabcut(bgr: np.ndarray) -> np.ndarray:
     return cv2.GaussianBlur(alpha, (9, 9), 0)
 
 
-def extract_portrait_matte(bgr: np.ndarray, use_rembg: bool = True) -> tuple[np.ndarray, np.ndarray]:
-    """Extract clean foreground BGR (fast color-spill decontamination) and soft alpha matte [0..1]."""
+def _refine_alpha_edge(alpha: np.ndarray) -> np.ndarray:
+    """Smooth low-res segmentation edges cleanly and trim outer 1px dark background rim."""
+    alpha = np.clip(alpha, 0.0, 1.0).astype(np.float32)
+    h, w = alpha.shape
+    k = max(3, (min(h, w) // 180) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    bin_mask = (alpha > 0.55).astype(np.uint8) * 255
+    cleaned = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, kernel, iterations=1)
+    cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, kernel, iterations=1)
+    # Trim 1px outer rim where dark background often clings, then soft-feather cleanly
+    erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    trimmed = cv2.erode(cleaned, erode_k, iterations=1)
+    soft = cv2.GaussianBlur(trimmed.astype(np.float32) / 255.0, (5, 5), 0.9)
+    alpha_tight = cv2.erode(alpha, erode_k, iterations=1)
+    refined = 0.50 * alpha_tight + 0.50 * soft
+    refined = np.where(refined < 0.08, 0.0, refined)
+    refined = np.where(refined > 0.94, 1.0, refined)
+    return np.clip(refined, 0.0, 1.0).astype(np.float32)
+
+
+def extract_portrait_matte(
+    bgr: np.ndarray,
+    use_rembg: bool = True,
+    decontaminate: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract soft alpha matte [0..1] and (optionally) edge-decontaminated foreground BGR."""
     alpha = _extract_matte_rembg(bgr) if use_rembg else None
     if alpha is None:
         alpha = _extract_matte_grabcut(bgr)
 
-    alpha = np.clip(alpha, 0.0, 1.0).astype(np.float32)
+    alpha = _refine_alpha_edge(alpha)
 
-    # Fast C-accelerated foreground color decontamination (~2ms):
-    # Bleed pure interior foreground colors (alpha >= 0.88) into semi-transparent hair/collar edges
-    # so old background color spill does not create a halo on white/blue studio backdrops.
-    sure_fg = (alpha >= 0.88).astype(np.float32)
+    if not decontaminate:
+        return bgr, alpha
+
+    # Erode sure_fg by 2px so color estimation NEVER samples dark outer background rim
+    erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    sure_fg = cv2.erode((alpha >= 0.90).astype(np.float32), erode_k, iterations=1)
     if float(sure_fg.sum()) >= 50.0:
         fg_f = bgr.astype(np.float32)
-        k = max(9, (min(bgr.shape[:2]) // 40) | 1)
+        k = max(7, (min(bgr.shape[:2]) // 45) | 1)
         num = cv2.GaussianBlur(fg_f * sure_fg[:, :, None], (k, k), 0)
         den = cv2.GaussianBlur(sure_fg, (k, k), 0)[:, :, None]
         est_fg = np.where(den > 1e-3, num / np.maximum(den, 1e-3), fg_f)
-        edge_w = np.clip((0.90 - alpha) / 0.72, 0.0, 1.0)[:, :, None]
+        in_edge = ((alpha > 0.06) & (alpha < 0.90)).astype(np.float32)
+        edge_w = (np.clip((0.90 - alpha) / 0.65, 0.0, 1.0) * in_edge)[:, :, None]
         fg_clean = np.clip(fg_f * (1.0 - edge_w) + est_fg * edge_w, 0, 255).astype(np.uint8)
     else:
         fg_clean = bgr.copy()
@@ -173,16 +202,10 @@ def harmonize_subject_for_studio(
         # Slightly recover overexposed bright face highlights against white bg
         l_ch = np.clip(l_ch * 0.94, 0.0, 255.0)
 
-    # 4. Subtle studio micro-contrast on L channel
-    l_u8 = np.clip(l_ch, 0, 255).astype(np.uint8)
-    clahe = cv2.createCLAHE(clipLimit=1.25, tileGridSize=(8, 8)).apply(l_u8).astype(np.float32)
-    l_final = np.clip(0.22 * clahe + 0.78 * l_ch, 0, 255).astype(np.uint8)
-
-    merged = cv2.merge([l_final, np.clip(a_ch, 0, 255).astype(np.uint8), np.clip(b_ch, 0, 255).astype(np.uint8)])
+    # 4. Crisp natural studio look without waxy skin blurring
+    merged = cv2.merge([np.clip(l_ch, 0, 255).astype(np.uint8), np.clip(a_ch, 0, 255).astype(np.uint8), np.clip(b_ch, 0, 255).astype(np.uint8)])
     harmonized = cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
-    # Gentle edge-preserving skin polish (subtle, preserves hair & eyes)
-    polished = cv2.bilateralFilter(harmonized, d=5, sigmaColor=14, sigmaSpace=14)
-    return cv2.addWeighted(harmonized, 0.65, polished, 0.35, 0)
+    return harmonized
 
 
 def composite_onto_studio_bg(
@@ -190,17 +213,13 @@ def composite_onto_studio_bg(
     alpha: np.ndarray,
     bg_bgr: tuple[int, int, int],
 ) -> np.ndarray:
-    """Composite foreground onto studio backdrop with soft ambient edge light-wrap."""
-    alpha_soft = cv2.GaussianBlur(alpha, (3, 3), 0)
+    """Composite foreground onto studio backdrop cleanly without glowing halos."""
+    alpha_soft = cv2.GaussianBlur(alpha, (3, 3), 0.7)
     alpha_3 = alpha_soft[:, :, None]
 
-    # Subtle ambient light wrap on outer 1-2px semi-transparent edge so cutout feels naturally lit
-    edge_band = np.clip((0.78 - alpha_soft) * (alpha_soft > 0.08), 0.0, 0.14)[:, :, None]
     fg_f = fg_bgr.astype(np.float32)
     bg_f = np.full_like(fg_f, bg_bgr, dtype=np.float32)
-    fg_wrapped = fg_f * (1.0 - edge_band) + bg_f * edge_band
-
-    comp = fg_wrapped * alpha_3 + bg_f * (1.0 - alpha_3)
+    comp = fg_f * alpha_3 + bg_f * (1.0 - alpha_3)
     return np.clip(comp, 0, 255).astype(np.uint8)
 
 
@@ -320,161 +339,151 @@ def align_head_and_shoulders(
 
 
 def _render_attire_template(style: AttireStyle, width: int, height: int) -> np.ndarray:
-    """Procedurally render a crisp, high-res RGBA formal attire overlay (blazer/shirt/tie)."""
-    pil = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    """Render a 3x supersampled anti-aliased RGBA formal attire overlay (blazer/shirt/tie)."""
+    ss = 3
+    w, h = width * ss, height * ss
+    pil = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(pil)
 
-    cx = width // 2
-    neck_top = round(height * 0.04)
-    collar_bot = round(height * 0.34)
-    shoulder_y = round(height * 0.16)
+    cx = w // 2
+    neck_top = round(h * 0.04)
+    shoulder_y = round(h * 0.14)
 
     if style == AttireStyle.WHITE_SHIRT:
         shirt_col = (244, 247, 252, 255)
-        shade_col = (212, 220, 232, 255)
+        shade_col = (214, 222, 234, 255)
         seam_col = (182, 192, 208, 255)
-        # Main torso & shoulders
         draw.polygon(
             [
-                (round(width * 0.36), neck_top),
-                (round(width * 0.64), neck_top),
-                (round(width * 0.96), shoulder_y + round(height * 0.16)),
-                (width, height),
-                (0, height),
-                (round(width * 0.04), shoulder_y + round(height * 0.16)),
+                (round(w * 0.34), neck_top),
+                (round(w * 0.66), neck_top),
+                (round(w * 0.96), shoulder_y + round(h * 0.14)),
+                (w, h),
+                (0, h),
+                (round(w * 0.04), shoulder_y + round(h * 0.14)),
             ],
             fill=shirt_col,
         )
-        # Cutout clean V-neck skin opening at top center
         draw.polygon(
             [
-                (round(width * 0.37), 0),
-                (round(width * 0.63), 0),
-                (cx, round(height * 0.24)),
+                (round(w * 0.36), 0),
+                (round(w * 0.64), 0),
+                (cx, round(h * 0.25)),
             ],
             fill=(0, 0, 0, 0),
         )
-        # Collar flaps
         draw.polygon(
             [
-                (round(width * 0.35), neck_top),
-                (cx - 2, round(height * 0.24)),
-                (round(width * 0.32), round(height * 0.29)),
-                (round(width * 0.28), round(height * 0.14)),
+                (round(w * 0.34), neck_top),
+                (cx - 4, round(h * 0.25)),
+                (round(w * 0.30), round(h * 0.30)),
+                (round(w * 0.26), round(h * 0.13)),
             ],
             fill=shade_col,
             outline=seam_col,
         )
         draw.polygon(
             [
-                (round(width * 0.65), neck_top),
-                (cx + 2, round(height * 0.24)),
-                (round(width * 0.68), round(height * 0.29)),
-                (round(width * 0.72), round(height * 0.14)),
+                (round(w * 0.66), neck_top),
+                (cx + 4, round(h * 0.25)),
+                (round(w * 0.70), round(h * 0.30)),
+                (round(w * 0.74), round(h * 0.13)),
             ],
             fill=shade_col,
             outline=seam_col,
         )
-        # Center placket
-        draw.line([(cx, round(height * 0.24)), (cx, height)], fill=seam_col, width=max(2, width // 180))
-        return np.asarray(pil, dtype=np.uint8)
+        draw.line([(cx, round(h * 0.25)), (cx, h)], fill=seam_col, width=max(2, w // 180))
+    else:
+        is_navy = style == AttireStyle.NAVY_BLAZER
+        coat_col = (26, 42, 74, 255) if is_navy else (30, 32, 36, 255)
+        lapel_col = (18, 30, 56, 255) if is_navy else (20, 22, 26, 255)
+        lapel_edge = (52, 72, 110, 255) if is_navy else (62, 65, 72, 255)
+        tie_col = (140, 32, 42, 255) if is_navy else (36, 62, 112, 255)
 
-    # Blazer styles (BLACK_BLAZER / NAVY_BLAZER)
-    is_navy = style == AttireStyle.NAVY_BLAZER
-    coat_col = (26, 42, 74, 255) if is_navy else (32, 34, 38, 255)
-    lapel_col = (18, 30, 56, 255) if is_navy else (22, 24, 28, 255)
-    lapel_edge = (52, 72, 110, 255) if is_navy else (62, 65, 72, 255)
-    tie_col = (140, 32, 42, 255) if is_navy else (38, 62, 108, 255)
+        draw.polygon(
+            [
+                (round(w * 0.32), neck_top),
+                (round(w * 0.68), neck_top),
+                (round(w * 0.97), shoulder_y + round(h * 0.16)),
+                (w, h),
+                (0, h),
+                (round(w * 0.03), shoulder_y + round(h * 0.16)),
+            ],
+            fill=coat_col,
+        )
+        draw.polygon(
+            [
+                (round(w * 0.35), neck_top),
+                (round(w * 0.65), neck_top),
+                (cx, round(h * 0.72)),
+            ],
+            fill=(245, 248, 252, 255),
+        )
+        # Curved neck cutout so skin connects naturally into shirt collar
+        draw.pieslice(
+            [round(w * 0.37), -round(h * 0.16), round(w * 0.63), round(h * 0.18)],
+            start=0,
+            end=180,
+            fill=(0, 0, 0, 0),
+        )
+        draw.polygon(
+            [
+                (cx - round(w * 0.042), round(h * 0.15)),
+                (cx + round(w * 0.042), round(h * 0.15)),
+                (cx + round(w * 0.024), round(h * 0.27)),
+                (cx - round(w * 0.024), round(h * 0.27)),
+            ],
+            fill=tie_col,
+        )
+        draw.polygon(
+            [
+                (cx - round(w * 0.024), round(h * 0.26)),
+                (cx + round(w * 0.024), round(h * 0.26)),
+                (cx + round(w * 0.052), round(h * 0.68)),
+                (cx, round(h * 0.75)),
+                (cx - round(w * 0.052), round(h * 0.68)),
+            ],
+            fill=tie_col,
+        )
+        draw.polygon(
+            [
+                (round(w * 0.35), neck_top),
+                (cx - round(w * 0.025), round(h * 0.18)),
+                (round(w * 0.33), round(h * 0.27)),
+            ],
+            fill=(228, 234, 242, 255),
+        )
+        draw.polygon(
+            [
+                (round(w * 0.65), neck_top),
+                (cx + round(w * 0.025), round(h * 0.18)),
+                (round(w * 0.67), round(h * 0.27)),
+            ],
+            fill=(228, 234, 242, 255),
+        )
+        draw.polygon(
+            [
+                (round(w * 0.33), neck_top),
+                (round(w * 0.23), round(h * 0.38)),
+                (round(w * 0.30), round(h * 0.42)),
+                (cx, round(h * 0.74)),
+            ],
+            fill=lapel_col,
+            outline=lapel_edge,
+        )
+        draw.polygon(
+            [
+                (round(w * 0.67), neck_top),
+                (round(w * 0.77), round(h * 0.38)),
+                (round(w * 0.70), round(h * 0.42)),
+                (cx, round(h * 0.74)),
+            ],
+            fill=lapel_col,
+            outline=lapel_edge,
+        )
 
-    # Coat body
-    draw.polygon(
-        [
-            (round(width * 0.34), neck_top),
-            (round(width * 0.66), neck_top),
-            (round(width * 0.97), shoulder_y + round(height * 0.18)),
-            (width, height),
-            (0, height),
-            (round(width * 0.03), shoulder_y + round(height * 0.18)),
-        ],
-        fill=coat_col,
-    )
-    # Inner white dress shirt V
-    draw.polygon(
-        [
-            (round(width * 0.37), neck_top),
-            (round(width * 0.63), neck_top),
-            (cx, round(height * 0.68)),
-        ],
-        fill=(245, 248, 252, 255),
-    )
-    # Neck opening at top
-    draw.polygon(
-        [
-            (round(width * 0.38), 0),
-            (round(width * 0.62), 0),
-            (cx, round(height * 0.18)),
-        ],
-        fill=(0, 0, 0, 0),
-    )
-    # Tie knot & blade
-    draw.polygon(
-        [
-            (cx - round(width * 0.045), round(height * 0.14)),
-            (cx + round(width * 0.045), round(height * 0.14)),
-            (cx + round(width * 0.025), round(height * 0.25)),
-            (cx - round(width * 0.025), round(height * 0.25)),
-        ],
-        fill=tie_col,
-    )
-    draw.polygon(
-        [
-            (cx - round(width * 0.025), round(height * 0.24)),
-            (cx + round(width * 0.025), round(height * 0.24)),
-            (cx + round(width * 0.055), round(height * 0.65)),
-            (cx, round(height * 0.72)),
-            (cx - round(width * 0.055), round(height * 0.65)),
-        ],
-        fill=tie_col,
-    )
-    # Shirt collars
-    draw.polygon(
-        [
-            (round(width * 0.36), neck_top),
-            (cx - 2, round(height * 0.19)),
-            (round(width * 0.34), round(height * 0.25)),
-        ],
-        fill=(228, 234, 242, 255),
-    )
-    draw.polygon(
-        [
-            (round(width * 0.64), neck_top),
-            (cx + 2, round(height * 0.19)),
-            (round(width * 0.66), round(height * 0.25)),
-        ],
-        fill=(228, 234, 242, 255),
-    )
-    # Blazer lapels
-    draw.polygon(
-        [
-            (round(width * 0.34), neck_top),
-            (round(width * 0.24), round(height * 0.38)),
-            (round(width * 0.31), round(height * 0.42)),
-            (cx, round(height * 0.68)),
-        ],
-        fill=lapel_col,
-        outline=lapel_edge,
-    )
-    draw.polygon(
-        [
-            (round(width * 0.66), neck_top),
-            (round(width * 0.76), round(height * 0.38)),
-            (round(width * 0.69), round(height * 0.42)),
-            (cx, round(height * 0.68)),
-        ],
-        fill=lapel_col,
-        outline=lapel_edge,
-    )
-    return np.asarray(pil, dtype=np.uint8)
+    pil_small = pil.resize((width, height), Image.Resampling.LANCZOS)
+    return np.asarray(pil_small, dtype=np.uint8)
 
 
 def overlay_formal_attire(
@@ -489,13 +498,12 @@ def overlay_formal_attire(
     h, w = bgr.shape[:2]
     fx, fy, fw, fh = face_box
     face_cx = fx + fw * 0.5
-    # Collar starts cleanly at mid-neck below chin
-    y_start = int(round(fy + fh * 1.12))
+    y_start = int(round(fy + fh * 1.10))
     if y_start >= h - 10:
         return bgr
 
-    suit_w = max(80, round(fw * 3.15))
-    suit_h = max(40, h - y_start + round(fh * 0.15))
+    suit_w = max(80, round(fw * 3.35))
+    suit_h = max(40, h - y_start + round(fh * 0.18))
     rgba = _render_attire_template(attire_style, suit_w, suit_h)
 
     suit_bgr = cv2.cvtColor(rgba[:, :, :3], cv2.COLOR_RGB2BGR).astype(np.float32)

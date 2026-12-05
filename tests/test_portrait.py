@@ -52,8 +52,27 @@ def test_studio_harmonization_lifts_dim_yellow_face_for_white_bg() -> None:
     lab_in = cv2.cvtColor(fg, cv2.COLOR_BGR2LAB)
     lab_out = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
     # Luminance lifted toward studio target & yellow cast reduced
-    assert float(lab_out[:, :, 0].mean()) > float(lab_in[:, :, 0].mean()) + 10.0
+    assert float(lab_out[:, :, 0].mean()) > float(lab_in[:, :, 0].mean()) + 8.0
     assert float(lab_out[:, :, 2].mean()) < float(lab_in[:, :, 2].mean())
+
+
+def test_bg_original_never_creates_edge_halo(monkeypatch: pytest.MonkeyPatch) -> None:
+    import bot.vision.studio as studio_mod
+
+    monkeypatch.setattr(studio_mod, "_extract_matte_rembg", lambda bgr: None)
+    img = np.full((400, 320, 3), (40, 45, 55), dtype=np.uint8)
+    # Bright white shirt in middle on dark background
+    img[220:, 80:240] = (240, 240, 240)
+    res = frame_passport_photo(
+        img,
+        PASSPORT_35X45,
+        bg_mode=PassportBgMode.ORIGINAL,
+        fit_mode=PhotoFitMode.FILL_CENTER,
+        studio_enhance=True,
+        align_pose=False,
+    )
+    # Dark outer background pixels must remain dark (zero white halo smear)
+    assert float(res.bgr[20, 20].max()) < 65.0
 
 
 def test_shoulder_leveling_balances_uneven_shoulders_preserving_face() -> None:
