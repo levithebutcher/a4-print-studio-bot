@@ -55,6 +55,8 @@ async def _ingest_images_into_session(
     state: FSMContext,
     session_mgr: EphemeralSessionManager,
     prefs_store: PreferencesStore,
+    settings: Settings | None = None,
+    uploaded_as_photo: bool = False,
 ) -> None:
     prefs = await prefs_store.get(chat_id)
     async with session_mgr.get_lock(chat_id):
@@ -97,9 +99,10 @@ async def _ingest_images_into_session(
         if session.mode == JobMode.FORM_UPLOAD:
             _, slot_spec, _ = resolve_form_slot(session)
 
+        max_batch = settings.max_batch_cards if settings is not None else 24
         for idx, img_path in enumerate(image_paths):
-            if session.mode == JobMode.BATCH_SHEET and len(session.assets) >= 24:
-                await reply_msg.answer("⚠️ Batch queue capped at 24 cards (3 A4 sheets). Tap Print Batch PDF first.")
+            if session.mode == JobMode.BATCH_SHEET and len(session.assets) >= max_batch:
+                await reply_msg.answer(f"⚠️ Batch queue capped at {max_batch} cards. Tap Print Batch PDF first.")
                 break
 
             label = f"Card {len(session.assets) + 1}"
@@ -141,6 +144,7 @@ async def _ingest_images_into_session(
                 ink_mode=session.signature_ink_mode,
                 form_slot_spec=slot_spec,
                 form_slot_key=session.form_slot_key,
+                uploaded_as_photo=uploaded_as_photo,
             )
             session.assets.append(asset)
             # Wipe initial download copy; raw_<id>.png holds clean metadata-free raw copy
@@ -161,6 +165,7 @@ async def _flush_album(
     state: FSMContext,
     session_mgr: EphemeralSessionManager,
     prefs_store: PreferencesStore,
+    settings: Settings | None = None,
 ) -> None:
     await asyncio.sleep(0.85)
     items = _ALBUM_BUFFERS.pop(media_group_id, [])
@@ -180,6 +185,8 @@ async def _flush_album(
         state=state,
         session_mgr=session_mgr,
         prefs_store=prefs_store,
+        settings=settings,
+        uploaded_as_photo=bool(first_msg.photo),
     )
 
 
@@ -398,7 +405,7 @@ async def handle_photo(
         if old_task is not None and not old_task.done():
             old_task.cancel()
         _ALBUM_TASKS[mgid] = asyncio.create_task(
-            _flush_album(mgid, message.bot, state, session_mgr, prefs_store)
+            _flush_album(mgid, message.bot, state, session_mgr, prefs_store, settings)
         )
         return
 
@@ -413,6 +420,8 @@ async def handle_photo(
         state=state,
         session_mgr=session_mgr,
         prefs_store=prefs_store,
+        settings=settings,
+        uploaded_as_photo=True,
     )
 
 
@@ -463,7 +472,7 @@ async def handle_document(
         if old_task is not None and not old_task.done():
             old_task.cancel()
         _ALBUM_TASKS[mgid] = asyncio.create_task(
-            _flush_album(mgid, message.bot, state, session_mgr, prefs_store)
+            _flush_album(mgid, message.bot, state, session_mgr, prefs_store, settings)
         )
         return
 
@@ -478,4 +487,6 @@ async def handle_document(
         state=state,
         session_mgr=session_mgr,
         prefs_store=prefs_store,
+        settings=settings,
+        uploaded_as_photo=False,
     )

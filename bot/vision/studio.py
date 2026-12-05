@@ -15,56 +15,56 @@ from bot.models import AttireStyle, PassportBgMode
 
 logger = logging.getLogger(__name__)
 
-_SILUETA_URL = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/silueta.onnx"
-_SILUETA_MD5 = "55e59e0d8062d2f5d013f4725ee84782"
+_HUMAN_SEG_URL = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net_human_seg.onnx"
+_HUMAN_SEG_MD5 = "c09ddc2e0104f800e3e1bb4652583d1f"
 _ORT_SESSION = None
 _ORT_LOCK = threading.Lock()
 
 
-def _find_or_download_silueta() -> Path | None:
-    """Locate cached silueta.onnx (44 MB) or fetch once atomically with MD5 verification."""
+def _find_or_download_human_seg() -> Path | None:
+    """Locate cached u2net_human_seg.onnx (168 MB) or fetch once atomically with MD5 verification."""
     candidates = [
-        Path.home() / ".u2net" / "silueta.onnx",
-        Path.home() / ".rembg" / "models" / "silueta" / "silueta.onnx",
+        Path.home() / ".u2net" / "u2net_human_seg.onnx",
+        Path.home() / ".rembg" / "models" / "u2net_human_seg" / "u2net_human_seg.onnx",
     ]
     for p in candidates:
-        if p.exists() and p.stat().st_size > 1_000_000:
+        if p.exists() and p.stat().st_size > 100_000_000:
             return p
 
     target = candidates[0]
     tmp = target.with_suffix(".onnx.part")
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        req = urllib.request.Request(_SILUETA_URL, headers={"User-Agent": "a4-print-bot/1.0"})
+        req = urllib.request.Request(_HUMAN_SEG_URL, headers={"User-Agent": "a4-print-bot/1.0"})
         h = hashlib.md5()
-        with urllib.request.urlopen(req, timeout=45) as resp, open(tmp, "wb") as out:
+        with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as out:
             while True:
-                chunk = resp.read(262144)
+                chunk = resp.read(524288)
                 if not chunk:
                     break
                 out.write(chunk)
                 h.update(chunk)
-        if h.hexdigest() != _SILUETA_MD5:
+        if h.hexdigest() != _HUMAN_SEG_MD5:
             tmp.unlink(missing_ok=True)
-            logger.warning("silueta.onnx checksum mismatch; falling back to GrabCut")
+            logger.warning("u2net_human_seg.onnx checksum mismatch; falling back to GrabCut")
             return None
         tmp.replace(target)
         return target
     except Exception as exc:  # noqa: BLE001
         tmp.unlink(missing_ok=True)
-        logger.debug("silueta.onnx download failed (%s), falling back to GrabCut", exc)
+        logger.debug("u2net_human_seg.onnx download failed (%s), falling back to GrabCut", exc)
         return None
 
 
-def _get_silueta_session():
-    """Load lightweight silueta ONNX session cleanly with bounded CPU threads (~480 MB RSS)."""
+def _get_human_seg_session():
+    """Load lightweight u2net_human_seg ONNX session (~0.7s/img, <950 MB RSS, preserves turbans/hijabs/white shirts)."""
     global _ORT_SESSION  # noqa: PLW0603
     if _ORT_SESSION is not None:
         return _ORT_SESSION
     with _ORT_LOCK:
         if _ORT_SESSION is not None:
             return _ORT_SESSION
-        model_path = _find_or_download_silueta()
+        model_path = _find_or_download_human_seg()
         if model_path is None:
             return None
         import onnxruntime as ort
@@ -81,10 +81,10 @@ def _get_silueta_session():
 
 
 def _extract_matte_rembg(bgr: np.ndarray) -> np.ndarray | None:
-    """Return float32 alpha matte in [0.0, 1.0] using lightweight ONNX silueta, or None."""
+    """Return float32 alpha matte in [0.0, 1.0] using human-aware u2net_human_seg ONNX, or None."""
     orig_h, orig_w = bgr.shape[:2]
     try:
-        sess = _get_silueta_session()
+        sess = _get_human_seg_session()
         if sess is None:
             return None
 
@@ -171,7 +171,7 @@ def _refine_alpha_edge(alpha: np.ndarray, guide_bgr: np.ndarray | None = None) -
     alpha = np.clip(alpha, 0.0, 1.0).astype(np.float32)
     h, w = alpha.shape
 
-    bin_mask = (alpha > 0.45).astype(np.uint8)
+    bin_mask = (alpha > 0.48).astype(np.uint8)
     num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(bin_mask)
     if num_labels > 2:
         cx, cy = w * 0.5, h * 0.52
@@ -187,7 +187,7 @@ def _refine_alpha_edge(alpha: np.ndarray, guide_bgr: np.ndarray | None = None) -
                 best_lbl = lbl
         keep_mask = (labels == best_lbl).astype(np.float32)
         ker_c = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(5, (min(h, w) // 85) | 1),) * 2)
-        alpha = alpha * cv2.dilate(keep_mask, ker_c, iterations=2)
+        alpha = alpha * cv2.dilate(keep_mask, ker_c, iterations=1)
 
     if guide_bgr is not None and guide_bgr.shape[:2] == (h, w):
         rad = max(2, min(4, min(h, w) // 110))

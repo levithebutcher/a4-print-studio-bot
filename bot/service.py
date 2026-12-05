@@ -137,6 +137,7 @@ def process_raw_image_sync(
     ink_mode: SignatureInkMode = SignatureInkMode.AUTO_BLACK,
     form_slot_spec: FormSlotSpec | None = None,
     form_slot_key: str = "photo",
+    uploaded_as_photo: bool = False,
 ) -> ProcessedAsset:
     """Run CV detection/framing/enhancement synchronously (intended for asyncio.to_thread)."""
     aid = asset_id or uuid.uuid4().hex[:10]
@@ -144,6 +145,8 @@ def process_raw_image_sync(
     processed_path = workspace_dir / f"proc_{aid}.png"
 
     bgr = load_image_exif_clean(raw_path)
+    src_h, src_w = bgr.shape[:2]
+    src_min_dim = min(src_h, src_w)
     if not clean_raw_path.exists():
         save_clean_image(bgr, clean_raw_path)
 
@@ -153,6 +156,7 @@ def process_raw_image_sync(
     confidence = 1.0
     used_crop = False
     face_detected = False
+    cropped_min_dim = 0
 
     if mode == JobMode.PASSPORT_PHOTO:
         if custom_print_size_mm is not None:
@@ -216,6 +220,7 @@ def process_raw_image_sync(
                 ),
             )
             face_detected = portrait.face_detected
+            cropped_min_dim = min(portrait.bgr.shape[0], portrait.bgr.shape[1])
             out_bgr = fit_photo_to_pixels(portrait.bgr, target_w, target_h)
         dpi_val = form_slot_spec.dpi if form_slot_spec else 200
         target_w_mm = target_w * 25.4 / dpi_val
@@ -234,9 +239,19 @@ def process_raw_image_sync(
     workspace_dir.mkdir(parents=True, exist_ok=True)
     save_clean_image(out_bgr, processed_path)
     h, w = out_bgr.shape[:2]
+    if cropped_min_dim == 0:
+        cropped_min_dim = min(h, w)
     eff_dpi = compute_effective_dpi(w, h, target_w_mm, target_h_mm)
     blur = estimate_blur_score(out_bgr)
-    warnings = build_quality_warnings(eff_dpi, blur, confidence, used_crop)
+    warnings = build_quality_warnings(
+        eff_dpi,
+        blur,
+        confidence,
+        used_crop,
+        uploaded_as_photo=uploaded_as_photo,
+        src_min_dim=src_min_dim,
+        cropped_min_dim=cropped_min_dim,
+    )
 
     return ProcessedAsset(
         asset_id=aid,
@@ -512,9 +527,14 @@ def build_form_upload_output_sync(session: PrintSession) -> FormRenderBundle:
     extra_notes: list[str] = []
     if notes:
         extra_notes.append(f"ℹ️ {notes}")
+    for w in asset.warnings:
+        if w not in extra_notes:
+            extra_notes.append(f"⚠️ {w}")
     for w in export_res.warnings:
         extra_notes.append(f"⚠️ {w}")
-    if extra_notes:
+    if asset.warnings or export_res.warnings:
+        lines.append("<blockquote>" + "\n".join(extra_notes) + "</blockquote>")
+    elif extra_notes:
         lines.append("<blockquote expandable>📋 <b>Portal Rules &amp; Checks</b>\n" + "\n".join(extra_notes) + "</blockquote>")
 
     return FormRenderBundle(
@@ -568,12 +588,10 @@ def _build_summary(
             edits.append(f"BG: {session.passport_bg.value.replace('_', ' ').title()}")
         if session.photo_name_date:
             edits.append(f"Strip: {session.photo_name_date}")
-        if session.studio_enhance:
-            edits.append("Studio Light")
+        if session.studio_enhance and session.passport_bg != PassportBgMode.ORIGINAL:
+            edits.append("Light Fix")
         if session.align_pose:
-            edits.append("Auto Align")
-        if session.attire_style != AttireStyle.NONE:
-            edits.append(session.attire_style.value.replace("_", " ").title())
+            edits.append("Level Tilt")
         if edits:
             card_rows.append(f"✨ <b>Active:</b> {' • '.join(edits)}")
     elif session.mode == JobMode.BATCH_SHEET:
@@ -600,7 +618,7 @@ def _build_summary(
                 seen_warnings.append(w)
     if seen_warnings:
         out_parts.append(
-            "<blockquote expandable>⚠️ <b>Quality &amp; Resolution Notes</b>\n"
+            "<blockquote>⚠️ <b>Quality &amp; Resolution Notes</b>\n"
             + "\n".join(f"• {w}" for w in seen_warnings[:3])
             + "</blockquote>"
         )

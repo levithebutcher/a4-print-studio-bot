@@ -142,12 +142,13 @@ class Settings(BaseSettings):
     auto_delete_output_seconds: int = 0
     prefs_db_path: Path = Path("data/prefs.sqlite3")
 
-    # Optional webhook deployment
+    # Optional owner & webhook deployment
+    owner_id: str = ""
     webhook_url: str = ""
     webhook_secret: str = ""
     webhook_host: str = "0.0.0.0"
     webhook_port: int = 8080
 
     # Safety bounds
-    max_batch_cards: int = 10
+    max_batch_cards: int = 24
     max_pdf_pages: int = 20

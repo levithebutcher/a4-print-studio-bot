@@ -144,3 +144,42 @@ def test_parse_custom_print_size_mm() -> None:
     assert s2 is not None and s2.width_mm == pytest.approx(101.6, abs=0.1)
     s3 = parse_custom_print_size_mm("3.5x4.5cm")
     assert s3 is not None and (s3.width_mm, s3.height_mm) == (35.0, 45.0)
+
+
+def test_pan_buttons_move_subject_in_matching_direction() -> None:
+    # Draw a bright red dot in the center of a dark scene so we can track pixel movement
+    img = np.zeros((500, 500, 3), dtype=np.uint8)
+    cv2.circle(img, (250, 250), 18, (0, 0, 255), -1)
+
+    def _dot_center(bgr: np.ndarray) -> tuple[float, float]:
+        ys, xs = np.where(bgr[:, :, 2] > 180)
+        return float(xs.mean()), float(ys.mean())
+
+    base = frame_passport_photo(img, PASSPORT_35X45, fit_mode=PhotoFitMode.FILL_CENTER, zoom_factor=1.35)
+    bx, by = _dot_center(base.bgr)
+
+    # Matching callbacks.py signs: up => +pan_y, down => -pan_y, left => +pan_x, right => -pan_x
+    up = frame_passport_photo(img, PASSPORT_35X45, fit_mode=PhotoFitMode.FILL_CENTER, zoom_factor=1.35, pan_y=0.12)
+    down = frame_passport_photo(img, PASSPORT_35X45, fit_mode=PhotoFitMode.FILL_CENTER, zoom_factor=1.35, pan_y=-0.12)
+    left = frame_passport_photo(img, PASSPORT_35X45, fit_mode=PhotoFitMode.FILL_CENTER, zoom_factor=1.35, pan_x=0.12)
+    right = frame_passport_photo(img, PASSPORT_35X45, fit_mode=PhotoFitMode.FILL_CENTER, zoom_factor=1.35, pan_x=-0.12)
+
+    assert _dot_center(up.bgr)[1] < by - 5.0
+    assert _dot_center(down.bgr)[1] > by + 5.0
+    assert _dot_center(left.bgr)[0] < bx - 5.0
+    assert _dot_center(right.bgr)[0] > bx + 5.0
+
+
+def test_lowres_telegram_photo_guidance_warning() -> None:
+    from bot.vision.quality import build_quality_warnings
+
+    warns = build_quality_warnings(
+        effective_dpi=140,
+        blur_score=60.0,
+        confidence=1.0,
+        auto_cropped=False,
+        uploaded_as_photo=True,
+        src_min_dim=280,
+        cropped_min_dim=180,
+    )
+    assert warns and "File (Document)" in warns[0]

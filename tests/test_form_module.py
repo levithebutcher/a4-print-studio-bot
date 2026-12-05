@@ -98,6 +98,23 @@ def test_signature_cleaner_and_exact_kb_bounds(tmp_path: Path) -> None:
         assert dpi_info is not None and round(dpi_info[0]) == 200
 
 
+def test_signature_cleaner_strips_dark_table_corner_and_trims() -> None:
+    h, w = 360, 640
+    paper = np.full((h, w, 3), (222, 232, 238), dtype=np.uint8)
+    for y in range(40, h, 38):
+        cv2.line(paper, (0, y), (w, y), (225, 195, 165), 1)
+    # Dark table corner touching (0, 0)
+    cv2.fillPoly(paper, [np.array([[0, 0], [95, 0], [0, 65]], np.int32)], (35, 40, 45))
+    # Actual signature in center
+    cv2.line(paper, (200, 180), (440, 180), (140, 50, 30), 4)
+    cv2.line(paper, (240, 140), (380, 220), (140, 50, 30), 4)
+
+    cleaned = clean_signature_or_stamp(paper, ink_mode=SignatureInkMode.AUTO_BLACK)
+    # Must trim tightly around signature (not keep 640px full frame with table corner!)
+    assert cleaned.shape[1] < 400 and cleaned.shape[0] < 200
+    assert float(cleaned[1, 1].mean()) >= 250.0
+
+
 def test_dense_photo_exact_kb_and_png_bounds(tmp_path: Path) -> None:
     rng = np.random.default_rng(7)
     dense_photo = rng.integers(30, 230, size=(700, 540, 3), dtype=np.uint8)

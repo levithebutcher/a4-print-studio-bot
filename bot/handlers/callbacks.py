@@ -405,13 +405,13 @@ async def cb_photo_studio_edit(
         elif action == "zout":
             session.photo_zoom = round(max(0.70, session.photo_zoom - 0.15), 2)
         elif action == "up":
-            session.photo_pan_y = round(max(-0.30, session.photo_pan_y - 0.06), 2)
+            session.photo_pan_y = round(min(0.36, session.photo_pan_y + 0.06), 2)
         elif action == "down":
-            session.photo_pan_y = round(min(0.30, session.photo_pan_y + 0.06), 2)
+            session.photo_pan_y = round(max(-0.36, session.photo_pan_y - 0.06), 2)
         elif action == "left":
-            session.photo_pan_x = round(max(-0.30, session.photo_pan_x - 0.06), 2)
+            session.photo_pan_x = round(min(0.36, session.photo_pan_x + 0.06), 2)
         elif action == "right":
-            session.photo_pan_x = round(min(0.30, session.photo_pan_x + 0.06), 2)
+            session.photo_pan_x = round(max(-0.36, session.photo_pan_x - 0.06), 2)
         elif action == "bplus":
             session.photo_brightness = min(45, session.photo_brightness + 10)
         elif action == "bminus":

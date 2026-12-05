@@ -73,20 +73,32 @@ def build_quality_warnings(
     blur_score: float,
     confidence: float,
     auto_cropped: bool,
+    *,
+    uploaded_as_photo: bool = False,
+    src_min_dim: int = 0,
+    cropped_min_dim: int = 0,
 ) -> list[str]:
-    """Generate concise, actionable print-quality hints."""
+    """Generate concise, actionable print-quality and Telegram-upload hints."""
     warnings: list[str] = []
-    if effective_dpi < 150:
-        warnings.append(
-            f"Low resolution (~{effective_dpi} DPI) — send as File/Document instead of Photo for sharper text"
-        )
-    elif effective_dpi < 240:
-        warnings.append(f"Moderate resolution (~{effective_dpi} DPI) — usable, 300+ DPI recommended")
+    via_photo_tip = (
+        "Telegram compresses Photos — send original via 📎 Paperclip ➜ File (Document) for full sharpness."
+        if uploaded_as_photo
+        else "Upload a sharper, higher-resolution original photo if available."
+    )
 
-    if blur_score < 35.0:
-        warnings.append("Image appears soft or slightly out of focus")
+    if effective_dpi < 160 or (0 < cropped_min_dim < 220) or (0 < src_min_dim < 320):
+        warnings.append(f"Low resolution (~{effective_dpi} DPI). {via_photo_tip}")
+    elif effective_dpi < 240 or (0 < cropped_min_dim < 300):
+        warnings.append(
+            f"Moderate resolution (~{effective_dpi} DPI) — usable, though 300+ DPI via 📎 ➜ File looks cleaner."
+            if uploaded_as_photo
+            else f"Moderate resolution (~{effective_dpi} DPI) — usable; higher-res source recommended."
+        )
+
+    if blur_score < 32.0:
+        warnings.append("Image appears soft or slightly out of focus.")
 
     if auto_cropped and confidence < 0.45:
-        warnings.append("Card edges were low-contrast — check preview or switch to Full Fit if clipped")
+        warnings.append("Card edges were low-contrast — check preview or switch to Full Fit if clipped.")
 
     return warnings

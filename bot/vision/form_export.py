@@ -51,14 +51,19 @@ def clean_signature_or_stamp(
 
     # Divide out lighting gradient so paper becomes uniformly bright
     norm_l = np.clip((l_ch.astype(np.float32) / bg) * 255.0, 0.0, 255.0)
-    # Estimate normalized paper level (around 85th percentile) and push background to pure white
+    # Estimate normalized paper level (85th percentile) and real dark ink floor (0.5th percentile for thin strokes)
     paper_level = float(np.percentile(norm_l, 85))
-    ink_floor = float(np.percentile(norm_l, 3))
-    span = max(25.0, paper_level - ink_floor)
+    ink_floor = float(np.percentile(norm_l, 0.5))
 
-    # Stretch ink-to-paper cleanly while clipping faint paper grain to 255
-    stretched = np.clip((norm_l - ink_floor * 0.85) * (255.0 / max(20.0, paper_level * 0.94 - ink_floor * 0.85)), 0, 255)
-    stretched = np.where(stretched > 218, 255.0, stretched).astype(np.uint8)
+    # Stretch ink-to-paper cleanly while clipping faint paper grain & pale ruled notebook lines to 255
+    stretched = np.clip((norm_l - ink_floor * 0.85) * (255.0 / max(20.0, paper_level * 0.90 - ink_floor * 0.85)), 0, 255)
+    str_low = float(np.percentile(stretched, 0.5))
+    str_paper = float(np.percentile(stretched, 85))
+    if str_paper - str_low > 60.0:
+        white_cut = float(np.clip(str_low + 0.65 * (str_paper - str_low), 150.0, 195.0))
+    else:
+        white_cut = 212.0
+    stretched = np.where(stretched > white_cut, 255.0, stretched).astype(np.uint8)
 
     if ink_mode == SignatureInkMode.AUTO_BLACK:
         # Darken stroke midtones cleanly while keeping smooth anti-aliased edges
@@ -84,11 +89,25 @@ def clean_signature_or_stamp(
     out_bgr = apply_brightness_contrast(out_bgr, brightness=brightness, contrast=contrast)
     # Re-ensure pure white background after brightness/contrast
     gray_chk = cv2.cvtColor(out_bgr, cv2.COLOR_BGR2GRAY)
-    out_bgr[gray_chk > 240] = (255, 255, 255)
+    out_bgr[gray_chk > 235] = (255, 255, 255)
 
-    # Auto-trim blank whitespace around ink strokes
-    ink_mask = cv2.cvtColor(out_bgr, cv2.COLOR_BGR2GRAY) < 228
-    coords = np.argwhere(ink_mask)
+    # Whiten isolated dark desk/table corners or edge shadows touching the outer 2px border
+    raw_ink = (cv2.cvtColor(out_bgr, cv2.COLOR_BGR2GRAY) < 228).astype(np.uint8)
+    n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(raw_ink)
+    clean_ink = raw_ink.copy()
+    if n_lbl > 2:
+        for lbl in range(1, n_lbl):
+            bx, by, bw, bh, _area = stats[lbl]
+            touches_border = bx <= 2 or by <= 2 or (bx + bw) >= (w - 2) or (by + bh) >= (h - 2)
+            # Small/medium blobs touching the image outer frame (desk corners, fingers) are noise
+            if touches_border and (bw < w * 0.45 and bh < h * 0.45):
+                clean_ink[lbls == lbl] = 0
+                out_bgr[lbls == lbl] = (255, 255, 255)
+
+    # Auto-trim blank whitespace around actual signature ink strokes
+    coords = np.argwhere(clean_ink > 0)
+    if len(coords) < 12:
+        coords = np.argwhere(raw_ink > 0)
     if len(coords) >= 12:
         y0, x0 = coords.min(axis=0)
         y1, x1 = coords.max(axis=0) + 1

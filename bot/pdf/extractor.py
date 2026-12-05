@@ -97,21 +97,22 @@ def extract_eaadhaar_front_back(page_bgr: np.ndarray) -> tuple[np.ndarray, np.nd
     if h <= w or h < 400 or w < 300:
         return None
 
-    # Locate the horizontal dashed cut band between 55% and 74% down the page
+    # Locate the horizontal dashed/solid cut band between 54% and 75% down the page
     gray = cv2.cvtColor(page_bgr, cv2.COLOR_BGR2GRAY)
     band_top = int(h * 0.54)
     band_bot = int(h * 0.75)
     band = gray[band_top:band_bot, int(w * 0.08) : int(w * 0.92)]
-    # Dark ink density per row; dashed scissor line shows as a thin spike on white paper
-    row_darkness = (band < 180).mean(axis=1)
+    center_band = gray[band_top:band_bot, int(w * 0.45) : int(w * 0.55)]
+    row_darkness = (band < 228).mean(axis=1)
+    center_darkness = (center_band < 228).mean(axis=1)
 
     split_y = int(h * 0.65)
     if row_darkness.size > 0:
-        # Look for a thin dark row (>12% dark pixels, surrounded by mostly white rows)
-        candidate_rows = np.where((row_darkness > 0.08) & (row_darkness < 0.65))[0]
+        # True scissor line crosses the center gutter between Front/Back cards and has white margin above & below
+        candidate_rows = np.where((row_darkness > 0.08) & (row_darkness < 0.72) & (center_darkness > 0.05))[0]
         for r in candidate_rows:
-            above = float(row_darkness[max(0, r - 6) : max(1, r - 1)].mean()) if r > 1 else 0.0
-            below = float(row_darkness[min(len(row_darkness) - 1, r + 2) : min(len(row_darkness), r + 7)].mean())
+            above = float(row_darkness[max(0, r - 8) : max(1, r - 1)].mean()) if r > 1 else 0.0
+            below = float(row_darkness[min(len(row_darkness) - 1, r + 2) : min(len(row_darkness), r + 9)].mean())
             if above < 0.05 and below < 0.05:
                 split_y = band_top + int(r) + max(4, int(h * 0.008))
                 break
@@ -126,17 +127,30 @@ def extract_eaadhaar_front_back(page_bgr: np.ndarray) -> tuple[np.ndarray, np.nd
     mid_right = int(bw * 0.55)
     mid_band = cv2.cvtColor(bottom_strip[:, mid_left:mid_right], cv2.COLOR_BGR2GRAY)
     col_darkness = (mid_band < 200).mean(axis=0)
-    # Pick column with lowest ink or the vertical dashed divider
     split_x = bw // 2
     if col_darkness.size > 0:
-        # Prefer pure white gutter or dashed line center
         split_x = mid_left + int(np.argmin(col_darkness))
 
     left_raw = bottom_strip[:, :split_x]
     right_raw = bottom_strip[:, split_x:]
 
-    front = _trim_uniform_margin(left_raw, tol=16)
-    back = _trim_uniform_margin(right_raw, tol=16)
+    def _tight_card_crop(half_bgr: np.ndarray) -> np.ndarray:
+        trimmed = _trim_uniform_margin(half_bgr, tol=16)
+        g = cv2.cvtColor(trimmed, cv2.COLOR_BGR2GRAY)
+        non_white = (g < 240).astype(np.uint8)
+        # Fallback tight content box if corners missed trimming (e.g., clipped top border or faint footer)
+        coords = np.argwhere(non_white > 0)
+        if len(coords) > 200:
+            y0, x0 = coords.min(axis=0)
+            y1, x1 = coords.max(axis=0) + 1
+            if (y1 - y0) < trimmed.shape[0] * 0.92 or (x1 - x0) < trimmed.shape[1] * 0.92:
+                pad = 4
+                hh, ww = trimmed.shape[:2]
+                return trimmed[max(0, y0 - pad) : min(hh, y1 + pad), max(0, x0 - pad) : min(ww, x1 + pad)]
+        return trimmed
+
+    front = _tight_card_crop(left_raw)
+    back = _tight_card_crop(right_raw)
 
     # Validate non-empty content
     if front.shape[0] < 40 or front.shape[1] < 60 or back.shape[0] < 40 or back.shape[1] < 60:
