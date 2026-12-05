@@ -1,0 +1,10 @@
+aiogram>=3.20.0
+aiosqlite>=0.20.0
+numpy>=1.26.0
+onnxruntime>=1.18.0
+opencv-python-headless>=4.9.0
+pillow>=10.3.0
+pydantic-settings>=2.6.0
+pymupdf>=1.24.0
+rembg>=2.0.59
+reportlab>=4.2.0

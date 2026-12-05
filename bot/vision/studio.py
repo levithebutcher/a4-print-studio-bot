@@ -4,7 +4,6 @@ import io
 import logging
 import math
 import threading
-from pathlib import Path
 
 import cv2
 import numpy as np
@@ -19,21 +18,14 @@ _REMBG_LOCK = threading.Lock()
 
 
 def _select_rembg_model_name() -> str:
-    """Prefer high-precision portrait/general models if cached, else fast u2net_human_seg."""
-    rembg_root = Path.home() / ".rembg" / "models"
-    u2net_home = Path.home() / ".u2net"
-    for name in ("birefnet-portrait", "birefnet-general-lite"):
-        d = rembg_root / name
-        if d.exists() and any(d.glob("*.onnx")):
-            return name
-        if (u2net_home / f"{name}.onnx").exists():
-            return name
+    """Use fast, low-RAM human portrait segmentation (avoids heavy BiRefNet RAM spikes)."""
     return "u2net_human_seg"
 
 
 def _extract_matte_rembg(bgr: np.ndarray) -> np.ndarray | None:
-    """Return float32 alpha matte in [0.0, 1.0] using rembg, or None if unavailable."""
+    """Return float32 alpha matte in [0.0, 1.0] using lightweight u2net_human_seg, or None."""
     model_name = _select_rembg_model_name()
+    orig_h, orig_w = bgr.shape[:2]
     try:
         from rembg import new_session, remove
 
@@ -43,12 +35,26 @@ def _extract_matte_rembg(bgr: np.ndarray) -> np.ndarray | None:
                 sess = new_session(model_name)
                 _REMBG_SESSIONS[model_name] = sess
 
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        # Cap input size before segmentation so CPU time & RAM stay tiny (~3x-5x faster)
+        max_side = max(orig_h, orig_w)
+        if max_side > 640:
+            scale = 640.0 / max_side
+            work_bgr = cv2.resize(
+                bgr,
+                (max(64, round(orig_w * scale)), max(64, round(orig_h * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            work_bgr = bgr
+
+        rgb = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)
         buf_in = io.BytesIO()
         Image.fromarray(rgb).save(buf_in, format="PNG")
         out_bytes = remove(buf_in.getvalue(), session=sess)
         rgba = Image.open(io.BytesIO(out_bytes)).convert("RGBA")
         alpha = np.asarray(rgba, dtype=np.uint8)[:, :, 3].astype(np.float32) / 255.0
+        if alpha.shape != (orig_h, orig_w):
+            alpha = cv2.resize(alpha, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
         return alpha
     except Exception as exc:  # noqa: BLE001
         logger.debug("rembg matte extraction failed, falling back to GrabCut: %s", exc)
@@ -87,14 +93,34 @@ def _extract_matte_grabcut(bgr: np.ndarray) -> np.ndarray:
 
 
 def _refine_alpha_edge(alpha: np.ndarray) -> np.ndarray:
-    """Smooth low-res segmentation edges cleanly and trim outer 1px dark background rim."""
+    """Smooth segmentation edges, drop stray background fragments, and trim outer halo."""
     alpha = np.clip(alpha, 0.0, 1.0).astype(np.float32)
     h, w = alpha.shape
     k = max(3, (min(h, w) // 180) | 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-    bin_mask = (alpha > 0.55).astype(np.uint8) * 255
+    bin_mask = (alpha > 0.50).astype(np.uint8) * 255
     cleaned = cv2.morphologyEx(bin_mask, cv2.MORPH_OPEN, kernel, iterations=1)
     cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, kernel, iterations=1)
+
+    # Keep the dominant central portrait component to drop unrelated side/background fragments
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats((cleaned > 0).astype(np.uint8))
+    if num_labels > 2:
+        cx, cy = w * 0.5, h * 0.52
+        best_lbl = 1
+        best_score = -1.0
+        for lbl in range(1, num_labels):
+            area = float(stats[lbl, cv2.CC_STAT_AREA])
+            dx = (centroids[lbl][0] - cx) / max(1.0, w)
+            dy = (centroids[lbl][1] - cy) / max(1.0, h)
+            dist_penalty = 1.0 + 3.0 * (dx * dx + dy * dy)
+            score = area / dist_penalty
+            if score > best_score:
+                best_score = score
+                best_lbl = lbl
+        keep_mask = (labels == best_lbl).astype(np.float32)
+        cleaned = (keep_mask * 255).astype(np.uint8)
+        alpha = alpha * cv2.dilate(keep_mask, kernel, iterations=2)
+
     # Trim 1px outer rim where dark background often clings, then soft-feather cleanly
     erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     trimmed = cv2.erode(cleaned, erode_k, iterations=1)
