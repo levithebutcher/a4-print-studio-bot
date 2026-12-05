@@ -12,7 +12,13 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 
 from bot.config import Settings
-from bot.handlers.common import send_or_update_preview
+from bot.handlers.common import (
+    cleanup_ephemeral_messages,
+    send_ephemeral_status,
+    send_or_update_preview,
+    track_ephemeral,
+    try_react,
+)
 from bot.handlers.states import PrintBotStates
 from bot.keyboards import eaadhaar_choice_keyboard
 from bot.models import CropMode, EnhancementMode, JobMode
@@ -71,6 +77,21 @@ async def _ingest_images_into_session(
         if session.mode in {JobMode.PASSPORT_PHOTO, JobMode.FORM_UPLOAD} and len(image_paths) >= 1:
             # Single-photo studio & form upload modes replace active photo cleanly
             session.assets.clear()
+
+        await cleanup_ephemeral_messages(bot, chat_id, session)
+        status_hint = {
+            JobMode.PASSPORT_PHOTO: "Detecting face &amp; shoulders, balancing studio light...",
+            JobMode.FORM_UPLOAD: "Formatting exact portal dimensions &amp; KB target...",
+            JobMode.DOCUMENT: "Deskewing page &amp; removing shadows...",
+            JobMode.BATCH_SHEET: "Auto-cropping card to 85.6×54 mm &amp; packing sheet...",
+        }.get(session.mode, "Detecting card corners &amp; preparing A4 layout...")
+        await send_ephemeral_status(
+            bot=bot,
+            chat_id=chat_id,
+            session=session,
+            text=f"⚡ <b>Processing in Studio...</b>\n<blockquote>{status_hint}</blockquote>",
+            reply_to_message=reply_msg,
+        )
 
         slot_spec = None
         if session.mode == JobMode.FORM_UPLOAD:
@@ -176,12 +197,13 @@ async def _handle_pdf_file(
     if info.is_encrypted:
         session.pdf_password_protected_path = pdf_path
         await state.set_state(PrintBotStates.waiting_pdf_password)
-        await message.answer(
-            "🔐 <b>Password-Protected PDF Detected</b>\n\n"
-            "Reply with the PDF password to unlock it in memory.\n"
-            "<i>(e-Aadhaar tip: First 4 letters of Name in CAPS + Birth Year, e.g. <code>RAVI1990</code>)</i>\n"
-            "Your password is never saved or logged."
+        sent = await message.answer(
+            "🔐 <b>Password-Protected PDF Detected</b>\n"
+            "<blockquote>Reply with the PDF password to unlock in memory.\n"
+            "<i>e-Aadhaar tip: First 4 letters of Name (CAPS) + Birth Year, e.g. <code>RAVI1990</code></i></blockquote>\n"
+            "<i>Your password is never saved or logged.</i>"
         )
+        track_ephemeral(session, sent)
         return
 
     await _process_unlocked_pdf(
@@ -203,6 +225,13 @@ async def _process_unlocked_pdf(
     settings: Settings,
 ) -> None:
     session = session_mgr.get_or_create_session(message.chat.id, default_mode=JobMode.ID_CARD)
+    await send_ephemeral_status(
+        bot=message.bot,
+        chat_id=message.chat.id,
+        session=session,
+        text="📄 <b>Analyzing PDF...</b>\n<blockquote>Rendering high-DPI pages &amp; checking for e-Aadhaar cutout.</blockquote>",
+        reply_to_message=message,
+    )
     try:
         pages, is_eaadhaar = await asyncio.to_thread(
             unlock_and_render_pdf,
@@ -212,7 +241,9 @@ async def _process_unlocked_pdf(
             settings.max_pdf_pages,
         )
     except ValueError:
-        await message.answer("❌ Wrong PDF password. Please reply with the correct password, or send /wipe to cancel.")
+        await cleanup_ephemeral_messages(message.bot, message.chat.id, session)
+        sent = await message.answer("❌ <b>Wrong PDF password.</b> Reply again with the correct password, or send /wipe to cancel.")
+        track_ephemeral(session, sent)
         return
 
     if not pages:
@@ -255,9 +286,6 @@ async def _process_unlocked_pdf(
             secure_wipe_file(fp)
         secure_wipe_file(pdf_path)
 
-        await message.answer(
-            "🪪 <b>e-Aadhaar Card Extracted!</b> Front and Back cards have been cropped to exact CR80 size (85.6 × 54 mm)."
-        )
         await send_or_update_preview(
             bot=message.bot,
             chat_id=message.chat.id,
@@ -326,6 +354,8 @@ async def handle_pdf_password_reply(
     pdf_path = session.pdf_password_protected_path
     await state.clear()
     session.pdf_password_protected_path = None
+    await try_react(message, "🔓")
+    await cleanup_ephemeral_messages(message.bot, message.chat.id, session)
 
     with contextlib.suppress(Exception):
         await message.bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.UPLOAD_DOCUMENT)
@@ -351,6 +381,7 @@ async def handle_photo(
     if not message.photo:
         return
 
+    await try_react(message, "⚡")
     session = session_mgr.get_or_create_session(message.chat.id, default_mode=JobMode.ID_CARD)
     largest = message.photo[-1]
     dl_path = session.workspace_dir / f"dl_{uuid.uuid4().hex[:10]}.jpg"
@@ -409,6 +440,7 @@ async def handle_document(
         )
         return
 
+    await try_react(message, "⚡")
     session = session_mgr.get_or_create_session(message.chat.id, default_mode=JobMode.ID_CARD)
     dl_ext = ".pdf" if is_pdf else (ext or ".png")
     dl_path = session.workspace_dir / f"dl_{uuid.uuid4().hex[:10]}{dl_ext}"

@@ -6,7 +6,7 @@ import logging
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
-from aiogram.types import FSInputFile, InputMediaPhoto, Message
+from aiogram.types import FSInputFile, InputMediaPhoto, Message, ReactionTypeEmoji
 
 from bot.keyboards import output_followup_keyboard, session_editor_keyboard
 from bot.models import JobMode, PrintSession
@@ -17,12 +17,77 @@ from bot.storage import PreferencesStore
 logger = logging.getLogger(__name__)
 
 PRIVACY_TEXT = (
-    "🔒 <b>Privacy & Zero-Retention Guarantee</b>\n\n"
-    "• <b>100% Local Processing:</b> Your ID cards, photos, signatures, and PDFs are never sent to external AI clouds or third-party servers.\n"
-    "• <b>Zero Disk Retention:</b> Uploaded photos, PDF passwords, and generated files live only in an isolated temporary workspace and are wiped immediately on completion or after 10 minutes of inactivity.\n"
-    "• <b>Metadata Stripped:</b> EXIF/GPS/device tags and PDF author metadata are completely removed.\n"
-    "• <b>Cyber Cafe Safety:</b> Enable <i>Auto-Delete Bot Output</i> in /settings to automatically remove delivered files from chat after 5 or 15 minutes, or tap /wipe anytime."
+    "🔒 <b>Privacy &amp; Zero-Retention Guarantee</b>\n"
+    "<blockquote>• <b>100% Local Processing:</b> Photos, ID cards, signatures &amp; PDFs never leave this server or go to external AI clouds.\n"
+    "• <b>Zero Disk Retention:</b> Uploaded files and passwords live only in an isolated temp workspace and wipe automatically.\n"
+    "• <b>Metadata Stripped:</b> EXIF/GPS tags &amp; PDF author info are erased before export.</blockquote>\n"
+    "<blockquote expandable>🛡️ <b>Cyber Cafe Safety Controls</b>\n"
+    "• Turn on <i>Auto-Delete Bot Output</i> in /settings (5m or 15m) on shared PCs.\n"
+    "• Tap <b>🗑️ Delete Output &amp; Wipe Session</b> on any delivered file, or run /wipe anytime to clear previews, prompts &amp; temp files.</blockquote>"
 )
+
+
+async def try_react(message: Message | None, emoji: str = "⚡") -> None:
+    """Best-effort emoji reaction to acknowledge user input without cluttering chat."""
+    if message is None:
+        return
+    with contextlib.suppress(Exception):
+        await message.react([ReactionTypeEmoji(emoji=emoji)])
+
+
+def track_ephemeral(session: PrintSession | None, msg: Message | None) -> None:
+    """Track temporary prompt/status messages so they can be auto-cleaned cleanly."""
+    if session is not None and msg is not None and msg.message_id not in session.ephemeral_message_ids:
+        session.ephemeral_message_ids.append(msg.message_id)
+
+
+async def cleanup_ephemeral_messages(bot: Bot, chat_id: int, session: PrintSession | None) -> None:
+    """Delete tracked temporary prompts/progress cards from the chat."""
+    if session is None or not session.ephemeral_message_ids:
+        return
+    ids = list(session.ephemeral_message_ids)
+    session.ephemeral_message_ids.clear()
+    for mid in ids:
+        with contextlib.suppress(Exception):
+            await bot.delete_message(chat_id=chat_id, message_id=mid)
+
+
+async def cleanup_preview_messages(
+    bot: Bot,
+    chat_id: int,
+    session: PrintSession | None,
+    keep_message_id: int | None = None,
+) -> None:
+    """Delete older preview cards in this session to keep the chat clean."""
+    if session is None or not session.preview_message_ids:
+        return
+    remaining: list[int] = []
+    for mid in session.preview_message_ids:
+        if keep_message_id is not None and mid == keep_message_id:
+            remaining.append(mid)
+            continue
+        with contextlib.suppress(Exception):
+            await bot.delete_message(chat_id=chat_id, message_id=mid)
+    session.preview_message_ids = remaining
+
+
+async def send_ephemeral_status(
+    bot: Bot,
+    chat_id: int,
+    session: PrintSession | None,
+    text: str,
+    reply_to_message: Message | None = None,
+) -> Message | None:
+    """Send a temporary progress/prompt card and track it for automatic cleanup."""
+    try:
+        if reply_to_message is not None:
+            sent = await reply_to_message.answer(text)
+        else:
+            sent = await bot.send_message(chat_id=chat_id, text=text)
+        track_ephemeral(session, sent)
+        return sent
+    except Exception:
+        return None
 
 
 async def send_or_update_preview(
@@ -42,8 +107,8 @@ async def send_or_update_preview(
         preview_path = form_bundle.preview_png_path
         temp_extra = form_bundle.export_result.file_path
         caption = (
-            f"{form_bundle.summary_text}\n\n"
-            "<i>Use the controls below to adjust framing, background, or ink, then tap Download.</i>"
+            f"{form_bundle.summary_text}\n"
+            "<i>Use the controls below to tune framing, background, or KB/px target, then tap Download.</i>"
         )
         pdf_temp = None
     else:
@@ -59,8 +124,8 @@ async def send_or_update_preview(
         pdf_temp = bundle.pdf_path
         temp_extra = None
         caption = (
-            f"{bundle.summary_text}\n\n"
-            "<i>Tip: Print the PDF at <b>Actual Size (100%)</b> on A4 paper for exact real-world dimensions.</i>"
+            f"{bundle.summary_text}\n"
+            "<i>Print PDF at <b>Actual Size (100%)</b> on A4 for exact millimeter accuracy.</i>"
         )
 
     try:
@@ -73,9 +138,11 @@ async def send_or_update_preview(
                     ),
                     reply_markup=markup,
                 )
+                await cleanup_ephemeral_messages(bot, chat_id, session)
                 return
             except TelegramBadRequest as exc:
                 if "message is not modified" in str(exc).lower():
+                    await cleanup_ephemeral_messages(bot, chat_id, session)
                     return
                 logger.debug("edit_media fallback to new message: %s", exc)
 
@@ -84,7 +151,10 @@ async def send_or_update_preview(
             sent = await reply_to_message.answer_photo(photo=photo_file, caption=caption, reply_markup=markup)
         else:
             sent = await bot.send_photo(chat_id=chat_id, photo=photo_file, caption=caption, reply_markup=markup)
+        old_keep = sent.message_id
         session.preview_message_ids.append(sent.message_id)
+        await cleanup_ephemeral_messages(bot, chat_id, session)
+        await cleanup_preview_messages(bot, chat_id, session, keep_message_id=old_keep)
     except TelegramRetryAfter as exc:
         await asyncio.sleep(exc.retry_after)
     finally:
@@ -122,13 +192,14 @@ async def export_and_send_form_file(
 
     caption = (
         f"✅ <b>Upload-Ready {slot_spec.label}</b>\n"
-        f"🏛️ <b>Portal:</b> {preset_name}\n"
+        f"<blockquote>🏛️ <b>Portal:</b> {preset_name}\n"
         f"📐 <b>Dimensions:</b> {res.width_px} × {res.height_px} px ({res.dpi} DPI)\n"
-        f"📦 <b>File Size:</b> {res.size_kb:.1f} KB (Target: {slot_spec.min_kb:g}–{slot_spec.max_kb:g} KB {res.format})\n\n"
-        "<i>Sent as a file (uncompressed) so dimensions and KB size remain exact for portal upload.</i>"
+        f"📦 <b>File Size:</b> {res.size_kb:.1f} KB (Target: {slot_spec.min_kb:g}–{slot_spec.max_kb:g} KB {res.format})</blockquote>\n"
+        "<i>Sent uncompressed as a Document so dimensions and KB stay exact for portal upload.</i>"
     )
     if res.warnings:
-        caption += "\n" + "\n".join(f"⚠️ <i>{w}</i>" for w in res.warnings)
+        warn_lines = "\n".join(f"⚠️ {w}" for w in res.warnings)
+        caption += f"\n<blockquote expandable>{warn_lines}</blockquote>"
 
     try:
         doc_msg = await bot.send_document(
@@ -176,11 +247,11 @@ async def export_and_send_print_files(
 
     caption = (
         f"✅ <b>Print-Ready A4 PDF</b>\n"
-        f"{bundle.summary_text}\n\n"
-        "🖨️ <b>Print Setting:</b> Select <b>A4</b> and <b>Actual Size / 100% Scale</b> (disable 'Fit to Page')."
+        f"{bundle.summary_text}\n"
+        "<blockquote>🖨️ <b>Print Setting:</b> Select <b>A4</b> paper and <b>Actual Size / 100% Scale</b> (turn off Fit to Page).</blockquote>"
     )
     if pdf_password:
-        caption += "\n🔐 <i>Protected with your PIN.</i>"
+        caption += "\n🔐 <i>Protected with your custom PDF PIN.</i>"
 
     try:
         doc_msg = await bot.send_document(

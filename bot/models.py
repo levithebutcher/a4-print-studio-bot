@@ -156,6 +156,7 @@ class PrintSession:
     cut_guides_override: CutGuideStyle | None = None
     pdf_password_protected_path: Path | None = None
     preview_message_ids: list[int] = field(default_factory=list)
+    ephemeral_message_ids: list[int] = field(default_factory=list)
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 

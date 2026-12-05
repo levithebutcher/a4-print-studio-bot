@@ -331,28 +331,35 @@ def _compute_placed_items(session: PrintSession, assets_bgr: list[np.ndarray], p
     return compute_document_fit_layout(dims, margin_preset=session.doc_margin)
 
 
-def _create_passport_studio_composite(single_bgr: np.ndarray, sheet_png_path: Path, out_path: Path) -> None:
-    """Create a side-by-side preview: Close-up Edited Photo (left) + A4 Sheet Preview (right)."""
+def _create_passport_studio_composite(
+    single_bgr: np.ndarray,
+    sheet_png_path: Path,
+    out_path: Path,
+    subtitle: str = "A4 Sheet Layout",
+) -> None:
+    """Create a sleek dark-header side-by-side studio card: Close-Up Photo (left) + A4 Sheet (right)."""
     sheet_bgr = load_image_exif_clean(sheet_png_path)
     sh, sw = sheet_bgr.shape[:2]
 
-    target_h = max(760, sh + 90)
-    # Place A4 sheet inside a padded right studio panel so paper edges are crisp & caption never overlaps
-    inner_sh = target_h - 86
+    header_h = 54
+    target_h = max(780, sh + header_h + 44)
+    inner_sh = target_h - header_h - 44
     inner_sw = max(1, round(sw * (inner_sh / sh)))
     sheet_resized = cv2.resize(sheet_bgr, (inner_sw, inner_sh), interpolation=cv2.INTER_AREA)
-    right_w = inner_sw + 44
-    right_panel = np.full((target_h, right_w, 3), (236, 240, 246), dtype=np.uint8)
-    sx, sy = 22, 60
-    cv2.rectangle(right_panel, (sx - 2, sy - 2), (sx + inner_sw + 1, sy + inner_sh + 1), (165, 175, 190), 2)
+
+    right_w = inner_sw + 48
+    right_panel = np.full((target_h, right_w, 3), (242, 238, 234), dtype=np.uint8)
+    sx, sy = 24, header_h + 22
+    # Soft drop shadow + crisp card frame
+    cv2.rectangle(right_panel, (sx + 4, sy + 4), (sx + inner_sw + 4, sy + inner_sh + 4), (212, 208, 202), -1)
+    cv2.rectangle(right_panel, (sx - 1, sy - 1), (sx + inner_sw + 1, sy + inner_sh + 1), (168, 176, 188), 2)
     right_panel[sy : sy + inner_sh, sx : sx + inner_sw] = sheet_resized
 
-    # Fit single portrait into left panel with subtle studio padding
-    left_w = max(400, round(target_h * 0.62))
-    panel_bg = np.full((target_h, left_w, 3), (244, 246, 249), dtype=np.uint8)
+    left_w = max(410, round(target_h * 0.60))
+    panel_bg = np.full((target_h, left_w, 3), (247, 244, 241), dtype=np.uint8)
     ph, pw = single_bgr.shape[:2]
-    max_pw = left_w - 52
-    max_ph = target_h - 104
+    max_pw = left_w - 56
+    max_ph = target_h - header_h - 52
     scale = min(max_pw / max(1, pw), max_ph / max(1, ph))
     rw, rh = max(1, round(pw * scale)), max(1, round(ph * scale))
     portrait_res = cv2.resize(
@@ -361,20 +368,24 @@ def _create_passport_studio_composite(single_bgr: np.ndarray, sheet_png_path: Pa
         interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LANCZOS4,
     )
     ox = (left_w - rw) // 2
-    oy = 60 + (max_ph - rh) // 2
-    cv2.rectangle(panel_bg, (ox - 2, oy - 2), (ox + rw + 1, oy + rh + 1), (165, 175, 190), 2)
+    oy = header_h + 22 + (max_ph - rh) // 2
+    cv2.rectangle(panel_bg, (ox + 4, oy + 4), (ox + rw + 4, oy + rh + 4), (212, 208, 202), -1)
+    cv2.rectangle(panel_bg, (ox - 1, oy - 1), (ox + rw + 1, oy + rh + 1), (168, 176, 188), 2)
     panel_bg[oy : oy + rh, ox : ox + rw] = portrait_res
 
-    divider = np.full((target_h, 6, 3), (210, 216, 224), dtype=np.uint8)
+    divider = np.full((target_h, 4, 3), (216, 220, 226), dtype=np.uint8)
     combined = np.hstack([panel_bg, divider, right_panel])
+    # Sleek dark slate header bar across top
+    combined[:header_h, :] = (42, 26, 15)  # #0F172A BGR
+
     pil = Image.fromarray(cv2.cvtColor(combined, cv2.COLOR_BGR2RGB))
     draw = ImageDraw.Draw(pil)
     try:
-        font = ImageFont.truetype("arialbd.ttf", 22)
+        font = ImageFont.truetype("arialbd.ttf", 21)
     except OSError:
         font = ImageFont.load_default()
-    draw.text((26, 20), "Close-Up Photo Preview", fill=(35, 45, 60), font=font)
-    draw.text((left_w + 28, 20), "A4 Sheet Layout", fill=(35, 45, 60), font=font)
+    draw.text((24, 15), "CLOSE-UP PREVIEW", fill=(241, 245, 249), font=font)
+    draw.text((left_w + 26, 15), subtitle, fill=(147, 197, 253), font=font)
     pil.save(out_path, format="PNG", compress_level=4)
 
 
@@ -413,7 +424,9 @@ def build_session_output_sync(
 
     if studio_composite_preview and session.mode == JobMode.PASSPORT_PHOTO and assets_bgr:
         comp_path = session.workspace_dir / f"StudioPreview_{out_id}.png"
-        _create_passport_studio_composite(assets_bgr[0], preview_path, comp_path)
+        spec = resolve_passport_size(session)
+        subtitle = f"A4 SHEET  •  {session.passport_count}x  ({spec.width_mm:g}×{spec.height_mm:g} mm)"
+        _create_passport_studio_composite(assets_bgr[0], preview_path, comp_path, subtitle=subtitle)
         preview_path.unlink(missing_ok=True)
         preview_path = comp_path
 
@@ -437,29 +450,31 @@ def build_session_output_sync(
 
 
 def _create_form_preview_image(formatted_bgr: np.ndarray, header_text: str, out_path: Path) -> None:
-    """Render a clean studio inspection card around the formatted pixel-exact asset."""
+    """Render a sleek dark-header studio inspection card around the formatted pixel-exact asset."""
     fh, fw = formatted_bgr.shape[:2]
-    # Scale comfortably to ~520px inside an 820x680 studio backdrop for sharp Telegram preview
-    canvas_w, canvas_h = 840, 680
+    header_h = 56
+    canvas_w, canvas_h = 860, 700
     scale = min(560.0 / max(1, fw), 480.0 / max(1, fh))
     disp_w = max(80, round(fw * scale))
     disp_h = max(80, round(fh * scale))
     interp = cv2.INTER_NEAREST if scale > 2.2 else (cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LANCZOS4)
     disp = cv2.resize(formatted_bgr, (disp_w, disp_h), interpolation=interp)
 
-    bg = np.full((canvas_h, canvas_w, 3), (236, 240, 246), dtype=np.uint8)
+    bg = np.full((canvas_h, canvas_w, 3), (242, 238, 234), dtype=np.uint8)
+    bg[:header_h, :] = (42, 26, 15)  # #0F172A BGR
     ox = (canvas_w - disp_w) // 2
-    oy = (canvas_h - disp_h) // 2 + 22
-    cv2.rectangle(bg, (ox - 2, oy - 2), (ox + disp_w + 1, oy + disp_h + 1), (150, 160, 175), 2)
+    oy = header_h + (canvas_h - header_h - disp_h) // 2
+    cv2.rectangle(bg, (ox + 4, oy + 4), (ox + disp_w + 4, oy + disp_h + 4), (210, 206, 200), -1)
+    cv2.rectangle(bg, (ox - 1, oy - 1), (ox + disp_w + 1, oy + disp_h + 1), (160, 170, 182), 2)
     bg[oy : oy + disp_h, ox : ox + disp_w] = disp
 
     pil = Image.fromarray(cv2.cvtColor(bg, cv2.COLOR_BGR2RGB))
     draw = ImageDraw.Draw(pil)
     try:
-        font = ImageFont.truetype("arialbd.ttf", 22)
+        font = ImageFont.truetype("arialbd.ttf", 21)
     except OSError:
         font = ImageFont.load_default()
-    draw.text((28, 22), header_text, fill=(28, 38, 52), font=font)
+    draw.text((26, 16), header_text, fill=(241, 245, 249), font=font)
     pil.save(out_path, format="PNG", compress_level=4)
 
 
@@ -482,19 +497,25 @@ def build_form_upload_output_sync(session: PrintSession) -> FormRenderBundle:
         max_kb=slot_spec.max_kb,
         dpi=slot_spec.dpi,
     )
-    badge = f"{preset_name} — {slot_spec.width_px}×{slot_spec.height_px} px • {export_res.size_kb:.1f} KB"
+    badge = f"{preset_name}  •  {slot_spec.width_px}×{slot_spec.height_px} px  •  {export_res.size_kb:.1f} KB"
     _create_form_preview_image(formatted_bgr, badge, preview_file)
 
     status_icon = "✅" if export_res.within_kb_bounds else "⚠️"
+    card_lines = [
+        f"📐 <b>Dimensions:</b> <code>{export_res.width_px} × {export_res.height_px} px</code> ({export_res.dpi} DPI)",
+        f"{status_icon} <b>File Size:</b> <code>{export_res.size_kb:.1f} KB</code>  (Target: {slot_spec.min_kb:g}–{slot_spec.max_kb:g} KB {export_res.format})",
+    ]
     lines = [
         f"📝 <b>{preset_name}</b> — <b>{slot_spec.label}</b>",
-        f"📐 <b>Dimensions:</b> {export_res.width_px} × {export_res.height_px} px ({export_res.dpi} DPI)",
-        f"{status_icon} <b>File Size:</b> {export_res.size_kb:.1f} KB (Target: {slot_spec.min_kb:g}–{slot_spec.max_kb:g} KB {export_res.format})",
+        f"<blockquote>" + "\n".join(card_lines) + "</blockquote>",
     ]
+    extra_notes: list[str] = []
     if notes:
-        lines.append(f"ℹ️ <i>{notes}</i>")
+        extra_notes.append(f"ℹ️ {notes}")
     for w in export_res.warnings:
-        lines.append(f"⚠️ <i>{w}</i>")
+        extra_notes.append(f"⚠️ {w}")
+    if extra_notes:
+        lines.append("<blockquote expandable>📋 <b>Portal Rules &amp; Checks</b>\n" + "\n".join(extra_notes) + "</blockquote>")
 
     return FormRenderBundle(
         export_result=export_res,
@@ -511,21 +532,23 @@ def _build_summary(
     dpi: int,
 ) -> str:
     min_dpi = min((a.effective_dpi for a in session.assets), default=dpi)
-    lines: list[str] = []
+    header = "🖨️ <b>Print Studio</b>"
+    card_rows: list[str] = []
 
     if session.mode == JobMode.ID_CARD:
         layout_names = {
             IdLayout.SINGLE_CARD: "Single Card (85.6 × 54 mm)",
-            IdLayout.SIDE_BY_SIDE: "Front + Back Side-by-Side (85.6 × 54 mm)",
-            IdLayout.STACKED_FOLD: "Book-Fold Front + Back (Fold center & laminate)",
-            IdLayout.DUPLEX_LONG_EDGE: "2-Page Duplex (Flip on Long Edge)",
-            IdLayout.DUPLEX_SHORT_EDGE: "2-Page Duplex (Flip on Short Edge)",
+            IdLayout.SIDE_BY_SIDE: "Front + Back Side-by-Side",
+            IdLayout.STACKED_FOLD: "Book-Fold (Fold center & laminate)",
+            IdLayout.DUPLEX_LONG_EDGE: "2-Page Duplex (Long Edge)",
+            IdLayout.DUPLEX_SHORT_EDGE: "2-Page Duplex (Short Edge)",
             IdLayout.MULTI_COPY_4: "4-Card Sheet (2×2 on A4)",
             IdLayout.MULTI_COPY_8: "8-Card Sheet (2×4 on A4)",
-            IdLayout.MULTI_COPY_10: "10-Card Compact Sheet (2×5 on A4)",
+            IdLayout.MULTI_COPY_10: "10-Card Compact (2×5 on A4)",
         }
-        lines.append(f"🪪 <b>ID Card A4 Layout:</b> {layout_names.get(session.id_layout, session.id_layout.value)}")
-        lines.append("📏 <b>Exact Size:</b> 85.6 × 54.0 mm (ISO CR80)")
+        header = "🪪 <b>ID Card Studio</b>"
+        card_rows.append(f"🧩 <b>Layout:</b> {layout_names.get(session.id_layout, session.id_layout.value)}")
+        card_rows.append("📏 <b>Size:</b> <code>85.6 × 54.0 mm</code> (ISO CR80)")
     elif session.mode == JobMode.PASSPORT_PHOTO:
         spec = resolve_passport_size(session)
         fit_names = {
@@ -533,10 +556,9 @@ def _build_summary(
             PhotoFitMode.FIT_WHOLE: "Full Photo (No Crop)",
             PhotoFitMode.FILL_CENTER: "Fill Center",
         }
-        lines.append(f"🖼️ <b>Photo Print Sheet:</b> {session.passport_count}× copies ({spec.name})")
-        lines.append(
-            f"📏 <b>Exact Print Size:</b> {spec.width_mm:g} × {spec.height_mm:g} mm each • <b>Framing:</b> {fit_names.get(session.photo_fit_mode, 'Auto')}"
-        )
+        header = "🖼️ <b>Photo Print Studio</b>"
+        card_rows.append(f"📐 <b>Size:</b> <code>{spec.width_mm:g} × {spec.height_mm:g} mm</code> ({session.passport_count}× copies)")
+        card_rows.append(f"🖼️ <b>Framing:</b> {fit_names.get(session.photo_fit_mode, 'Auto')}")
         edits: list[str] = []
         if abs(session.photo_zoom - 1.0) >= 0.05:
             edits.append(f"Zoom {session.photo_zoom:.2f}×")
@@ -553,16 +575,23 @@ def _build_summary(
         if session.attire_style != AttireStyle.NONE:
             edits.append(session.attire_style.value.replace("_", " ").title())
         if edits:
-            lines.append(f"🎨 <b>Studio:</b> {' • '.join(edits)}")
+            card_rows.append(f"✨ <b>Active:</b> {' • '.join(edits)}")
     elif session.mode == JobMode.BATCH_SHEET:
-        lines.append(f"📦 <b>Batch Sheet:</b> {len(session.assets)} cards packed across {page_count} A4 page(s)")
-        lines.append("📏 <b>Exact Size:</b> 85.6 × 54.0 mm each")
+        header = "📦 <b>Cyber Cafe Batch Sheet</b>"
+        card_rows.append(f"🗂️ <b>Queue:</b> {len(session.assets)} cards → {page_count} A4 page(s)")
+        card_rows.append("📏 <b>Size:</b> <code>85.6 × 54.0 mm</code> each")
     else:
-        lines.append(f"📄 <b>A4 Document Scan:</b> {len(session.assets)} page(s) ({session.doc_margin.value} margin)")
+        header = "📄 <b>Document A4 Scanner</b>"
+        card_rows.append(f"📑 <b>Pages:</b> {len(session.assets)} page(s) • Margin: {session.doc_margin.value}")
 
-    lines.append(f"🖨️ <b>Output:</b> {page_count} A4 page(s) • {placed_count} item(s) • Source ~{min_dpi} DPI")
+    card_rows.append(f"🖨️ <b>Output:</b> {page_count} A4 page(s) • {placed_count} item(s) • ~{min_dpi} DPI")
     if cut_guides != CutGuideStyle.NONE and session.mode != JobMode.DOCUMENT:
-        lines.append(f"✂️ <b>Cut Guides:</b> {cut_guides.value.replace('_', ' ').title()}")
+        card_rows.append(f"✂️ <b>Cut Guides:</b> {cut_guides.value.replace('_', ' ').title()}")
+
+    out_parts = [
+        header,
+        "<blockquote>" + "\n".join(card_rows) + "</blockquote>",
+    ]
 
     seen_warnings: list[str] = []
     for a in session.assets:
@@ -570,8 +599,10 @@ def _build_summary(
             if w not in seen_warnings:
                 seen_warnings.append(w)
     if seen_warnings:
-        lines.append("")
-        for w in seen_warnings[:2]:
-            lines.append(f"⚠️ <i>{w}</i>")
+        out_parts.append(
+            "<blockquote expandable>⚠️ <b>Quality &amp; Resolution Notes</b>\n"
+            + "\n".join(f"• {w}" for w in seen_warnings[:3])
+            + "</blockquote>"
+        )
 
-    return "\n".join(lines)
+    return "\n".join(out_parts)
