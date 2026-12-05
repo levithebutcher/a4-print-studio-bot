@@ -7,7 +7,12 @@ import pytest
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
-from bot.pdf.extractor import extract_eaadhaar_front_back, inspect_pdf, unlock_and_render_pdf
+from bot.pdf.extractor import (
+    extract_eaadhaar_from_image,
+    extract_eaadhaar_front_back,
+    inspect_pdf,
+    unlock_and_render_pdf,
+)
 
 
 def _create_synthetic_eaadhaar_pdf(pdf_path: Path, password: str | None = None) -> None:
@@ -61,3 +66,31 @@ def test_encrypted_eaadhaar_unlock_and_split(tmp_path: Path) -> None:
     front, back = pair
     assert front.shape[0] > 100 and front.shape[1] > 200
     assert back.shape[0] > 100 and back.shape[1] > 200
+
+
+def test_eaadhaar_image_screenshot_cut_and_non_false_positive() -> None:
+    import cv2
+    import numpy as np
+
+    h, w = 800, 1000
+    img = np.full((h, w, 3), 255, dtype=np.uint8)
+    # Vertical center dashed fold line
+    for y in range(20, h - 10, 16):
+        cv2.line(img, (w // 2, y), (w // 2, y + 8), (40, 40, 40), 2)
+    # Horizontal dashed scissor line at y=490
+    for x in range(30, w - 30, 18):
+        cv2.line(img, (x, 490), (x + 9, 490), (40, 40, 40), 2)
+    # Front and Back card content below scissor line
+    cv2.rectangle(img, (40, 520), (w // 2 - 20, 780), (40, 80, 180), 3)
+    cv2.rectangle(img, (w // 2 + 20, 520), (w - 40, 780), (40, 80, 180), 3)
+
+    pair = extract_eaadhaar_from_image(img)
+    assert pair is not None
+    front, back = pair
+    assert 220 <= front.shape[0] <= 290 and 400 <= front.shape[1] <= 470
+    assert 220 <= back.shape[0] <= 290 and 400 <= back.shape[1] <= 470
+
+    # Ordinary plain card/photo without dashed lines must return None
+    plain = np.full((600, 900, 3), (200, 210, 220), dtype=np.uint8)
+    cv2.rectangle(plain, (120, 90), (780, 510), (30, 50, 90), -1)
+    assert extract_eaadhaar_from_image(plain) is None

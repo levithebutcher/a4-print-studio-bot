@@ -22,11 +22,16 @@ from bot.handlers.common import (
 from bot.handlers.states import PrintBotStates
 from bot.keyboards import eaadhaar_choice_keyboard
 from bot.models import CropMode, EnhancementMode, JobMode
-from bot.pdf.extractor import extract_eaadhaar_front_back, inspect_pdf, unlock_and_render_pdf
+from bot.pdf.extractor import (
+    extract_eaadhaar_from_image,
+    extract_eaadhaar_front_back,
+    inspect_pdf,
+    unlock_and_render_pdf,
+)
 from bot.privacy import EphemeralSessionManager, secure_wipe_file
 from bot.service import process_raw_image_sync, resolve_form_slot
 from bot.storage import PreferencesStore
-from bot.vision.quality import save_clean_image
+from bot.vision.quality import load_image_exif_clean, save_clean_image
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +103,39 @@ async def _ingest_images_into_session(
         slot_spec = None
         if session.mode == JobMode.FORM_UPLOAD:
             _, slot_spec, _ = resolve_form_slot(session)
+
+        # Auto-split e-Aadhaar letter/cutout screenshots uploaded directly as an image in ID_CARD mode
+        if session.mode == JobMode.ID_CARD and len(image_paths) == 1 and len(session.assets) == 0:
+            raw_bgr = await asyncio.to_thread(load_image_exif_clean, image_paths[0])
+            ea_pair = await asyncio.to_thread(extract_eaadhaar_from_image, raw_bgr)
+            if ea_pair is not None:
+                front_bgr, back_bgr = ea_pair
+                f_path = session.workspace_dir / f"tmp_ea_img_f_{uuid.uuid4().hex[:6]}.png"
+                b_path = session.workspace_dir / f"tmp_ea_img_b_{uuid.uuid4().hex[:6]}.png"
+                await asyncio.to_thread(save_clean_image, front_bgr, f_path)
+                await asyncio.to_thread(save_clean_image, back_bgr, b_path)
+                for lbl, p_half in (("Front", f_path), ("Back", b_path)):
+                    asset = await asyncio.to_thread(
+                        process_raw_image_sync,
+                        raw_path=p_half,
+                        workspace_dir=session.workspace_dir,
+                        mode=JobMode.ID_CARD,
+                        enhance_mode=EnhancementMode.NATURAL,
+                        crop_mode=CropMode.SMART_FIT,
+                        label=lbl,
+                        uploaded_as_photo=uploaded_as_photo,
+                    )
+                    session.assets.append(asset)
+                    secure_wipe_file(p_half)
+                secure_wipe_file(image_paths[0])
+                await send_or_update_preview(
+                    bot=bot,
+                    chat_id=chat_id,
+                    session=session,
+                    prefs_store=prefs_store,
+                    reply_to_message=reply_msg,
+                )
+                return
 
         max_batch = settings.max_batch_cards if settings is not None else 24
         for idx, img_path in enumerate(image_paths):
