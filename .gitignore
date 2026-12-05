@@ -12,3 +12,4 @@ tmp/
 *.log
 .pytest_cache/
 *_Dev.ipynb
+*.egg-info/
