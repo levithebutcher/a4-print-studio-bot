@@ -103,10 +103,10 @@ def _tight_card_crop(half_bgr: np.ndarray) -> np.ndarray:
 
 
 def _find_vertical_divider(gray: np.ndarray) -> tuple[int, int]:
-    """Locate center vertical fold/cut line column and its dash-transition count."""
+    """Locate center vertical fold/cut line column and its dash-transition score."""
     h, w = gray.shape
     c0, c1 = int(w * 0.42), int(w * 0.58)
-    cband = gray[int(h * 0.45) : int(h * 0.96), c0:c1] < 205
+    cband = gray[int(h * 0.35) : int(h * 0.95), c0:c1] < 225
     if cband.shape[0] < 20 or cband.shape[1] < 4:
         return w // 2, 0
     col_trans = (cband[:-1, :] != cband[1:, :]).sum(axis=0)
@@ -115,8 +115,24 @@ def _find_vertical_divider(gray: np.ndarray) -> tuple[int, int]:
     if max_trans >= 12:
         return c0 + best_idx, max_trans
 
+    # Boxed e-Aadhaar fallback: blurred/solid center seam spanning most of the letter height
+    s0, s1 = int(w * 0.45), int(w * 0.55)
+    sband = gray[int(h * 0.12) : int(h * 0.76), s0:s1] < 222
+    if sband.shape[0] >= 40 and sband.shape[1] >= 4:
+        col_sol = sband.mean(axis=0)
+        sol_idx = int(np.argmax(col_sol))
+        if float(col_sol[sol_idx]) >= 0.78:
+            # Prefer a narrow white center gutter right beside the solid box border if present
+            gutter_x = s0 + sol_idx
+            for dx in range(-4, 5):
+                xx = gutter_x + dx
+                if s0 <= xx < s1 and float(col_sol[xx - s0]) < 0.25:
+                    if any(0 <= xx + d - s0 < s1 - s0 and float(col_sol[xx + d - s0]) >= 0.65 for d in (-3, -2, -1, 1, 2, 3)):
+                        return xx, 24
+            return gutter_x, 24
+
     # Fallback: whitest column in bottom strip
-    bot = gray[int(h * 0.65) : int(h * 0.96), c0:c1] < 205
+    bot = gray[int(h * 0.65) : int(h * 0.96), c0:c1] < 220
     col_dark = bot.mean(axis=0)
     return (c0 + int(np.argmin(col_dark))), max_trans
 
@@ -126,28 +142,32 @@ def _find_scissor_row(gray: np.ndarray, split_x: int, y_min_frac: float = 0.40, 
     h, w = gray.shape
     r0 = int(h * y_min_frac)
     r1 = int(h * y_max_frac)
-    lx1 = max(int(w * 0.08), split_x - 10)
-    rx0 = min(int(w * 0.90), split_x + 10)
+    lx1 = max(int(w * 0.08), split_x - 8)
+    rx0 = min(int(w * 0.90), split_x + 8)
     if r1 - r0 < 20 or lx1 <= int(w * 0.06) + 12 or rx0 >= int(w * 0.94) - 12:
         return None, 0
 
-    lb = gray[r0:r1, int(w * 0.06) : lx1] < 210
-    rb = gray[r0:r1, rx0 : int(w * 0.94)] < 210
+    # Use < 228 so faint JPEG-compressed dashed cut lines on low-res e-Aadhaar images remain visible
+    lb = gray[r0:r1, int(w * 0.06) : lx1] < 228
+    rb = gray[r0:r1, rx0 : int(w * 0.94)] < 228
     l_tr = (lb[:, :-1] != lb[:, 1:]).sum(axis=1)
     r_tr = (rb[:, :-1] != rb[:, 1:]).sum(axis=1)
     l_dk = lb.mean(axis=1)
     r_dk = rb.mean(axis=1)
 
+    gap_max = max(3, int(round(h * 0.008)))
+    x_a, x_b = int(w * 0.08), int(w * 0.92)
     best_y: int | None = None
     best_sc = 0
     for idx in range(len(l_tr)):
         sc = min(int(l_tr[idx]), int(r_tr[idx]))
-        if sc < 6 or l_dk[idx] > 0.72 or r_dk[idx] > 0.72:
+        if sc < 6 or l_dk[idx] > 0.85 or r_dk[idx] > 0.85:
             continue
         y = r0 + idx
-        above = float((gray[max(0, y - 7) : max(1, y - 2), int(w * 0.06) : int(w * 0.94)] < 210).mean())
-        below = float((gray[min(h - 1, y + 3) : min(h, y + 8), int(w * 0.06) : int(w * 0.94)] < 210).mean())
-        if above < 0.08 and below < 0.08 and sc > best_sc:
+        # Verify crisp white gutter within a few pixels both above and below the dashed line
+        min_ab = min(float((gray[max(0, y - k), x_a:x_b] < 222).mean()) for k in range(1, gap_max + 1))
+        min_bl = min(float((gray[min(h - 1, y + k), x_a:x_b] < 222).mean()) for k in range(1, gap_max + 1))
+        if min_ab < 0.05 and min_bl < 0.05 and sc > best_sc:
             best_sc = sc
             best_y = y
     return best_y, best_sc

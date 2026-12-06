@@ -94,3 +94,38 @@ def test_eaadhaar_image_screenshot_cut_and_non_false_positive() -> None:
     plain = np.full((600, 900, 3), (200, 210, 220), dtype=np.uint8)
     cv2.rectangle(plain, (120, 90), (780, 510), (30, 50, 90), -1)
     assert extract_eaadhaar_from_image(plain) is None
+
+
+def test_boxed_lowres_eaadhaar_image_and_cutout_mode() -> None:
+    import cv2
+    import numpy as np
+    from bot.models import CropMode
+    from bot.vision.detector import detect_and_warp
+
+    # Low-res portrait boxed UIDAI e-Aadhaar letter (~20% white bottom footer)
+    h, w = 516, 387
+    img = np.full((h, w, 3), 255, dtype=np.uint8)
+    # Left & right outer panel boxes with double vertical center seam
+    cv2.rectangle(img, (22, 16), (190, 407), (50, 50, 50), 1)
+    cv2.rectangle(img, (196, 16), (365, 407), (50, 50, 50), 1)
+    for y in range(20, 404, 4):
+        cv2.line(img, (193, y), (193, y + 1), (185, 185, 185), 1)
+    # Faint horizontal scissor row at y=302 and tricolor banner just 5px below
+    for x in range(26, 360, 4):
+        cv2.line(img, (x, 302), (x + 1, 302), (200, 200, 200), 1)
+    cv2.rectangle(img, (60, 307), (180, 318), (40, 140, 220), -1)
+    cv2.rectangle(img, (235, 307), (350, 318), (60, 160, 60), -1)
+    # Photo + QR rectangles inside lower half cards
+    cv2.rectangle(img, (32, 330), (64, 370), (70, 70, 70), -1)
+    cv2.rectangle(img, (152, 365), (184, 396), (40, 40, 40), -1)
+
+    pair = extract_eaadhaar_from_image(img)
+    assert pair is not None
+    front, back = pair
+    assert 90 <= front.shape[0] <= 115 and 155 <= front.shape[1] <= 178
+    assert 90 <= back.shape[0] <= 115 and 155 <= back.shape[1] <= 178
+
+    # E_AADHAAR_CUTOUT must preserve the full card instead of cropping internal photo/QR boxes
+    det = detect_and_warp(front, crop_mode=CropMode.E_AADHAAR_CUTOUT, is_id_card=True)
+    assert det.used_perspective_crop is False
+    assert det.warped_bgr.shape[1] >= front.shape[1] - 6

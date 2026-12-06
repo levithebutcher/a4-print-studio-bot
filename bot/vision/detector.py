@@ -347,7 +347,7 @@ def detect_and_warp(
     """Detect card/document boundary, perspective-dewarp, and orient cleanly."""
     target_aspect = CR80_CARD.aspect_ratio if is_id_card else None
 
-    if crop_mode == CropMode.SMART_FIT:
+    if crop_mode in {CropMode.SMART_FIT, CropMode.E_AADHAAR_CUTOUT}:
         trimmed = _trim_uniform_margin(bgr)
         if is_id_card:
             trimmed = _ensure_landscape_card(trimmed)
