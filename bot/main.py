@@ -23,21 +23,16 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+MENU_COMMANDS = (
+    BotCommand(command="start", description="Open PrintReady Single-Card Studio"),
+    BotCommand(command="settings", description="Print DPI, cut guides, duplex nudge & auto-delete"),
+    BotCommand(command="privacy", description="Zero-retention privacy guarantee"),
+    BotCommand(command="wipe", description="Clear session & wipe entire chat clean"),
+)
+
+
 async def _register_commands(bot: Bot) -> None:
-    cmds = [
-        BotCommand(command="start", description="Open print & photo mode menu"),
-        BotCommand(command="id", description="ID Card mode (Aadhaar, PAN, DL, ATM)"),
-        BotCommand(command="photo", description="Photo Print Sheet Studio (4-25 copies on A4)"),
-        BotCommand(command="exam", description="Exam / Govt Form photo & sign (exact px & KB)"),
-        BotCommand(command="sign", description="Signature & thumb cleaner (exact KB/px)"),
-        BotCommand(command="presets", description="List all supported exam & portal presets"),
-        BotCommand(command="doc", description="Document & certificate A4 scan"),
-        BotCommand(command="batch", description="Cyber Cafe batch sheet (8 cards/A4)"),
-        BotCommand(command="settings", description="Print DPI, cut guides, duplex nudge, privacy"),
-        BotCommand(command="privacy", description="Zero-retention privacy guarantee"),
-        BotCommand(command="wipe", description="Clear session & wipe temporary files now"),
-    ]
-    await bot.set_my_commands(cmds)
+    await bot.set_my_commands(list(MENU_COMMANDS))
 
 
 def build_dispatcher(

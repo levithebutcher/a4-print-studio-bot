@@ -12,7 +12,8 @@ from bot.keyboards import (
     settings_keyboard,
     start_menu_keyboard,
 )
-from bot.main import build_dispatcher
+from bot.handlers.common import _create_studio_banner_png, build_studio_home_caption
+from bot.main import MENU_COMMANDS, build_dispatcher
 from bot.models import JobMode, PrintSession, ProcessedAsset, UserPreferences
 from bot.privacy import EphemeralSessionManager
 from bot.storage import PreferencesStore
@@ -31,7 +32,15 @@ def _check_markup_callback_lengths(markup) -> None:
 
 def test_all_keyboards_valid_callback_lengths(tmp_path) -> None:
     prefs = UserPreferences()
-    _check_markup_callback_lengths(start_menu_keyboard())
+    assert set(JobMode) == {JobMode.ID_CARD, JobMode.PASSPORT_PHOTO, JobMode.FORM_UPLOAD}
+
+    start_kb = start_menu_keyboard()
+    _check_markup_callback_lengths(start_kb)
+    start_cbs = [b.callback_data for row in start_kb.inline_keyboard for b in row]
+    assert start_cbs == ["mode:id_card", "mode:passport_photo", "mode:form_upload"]
+    assert "cfg:open" not in start_cbs and "cfg:privacy" not in start_cbs
+
+    _check_markup_callback_lengths(start_menu_keyboard(JobMode.FORM_UPLOAD, "ssc"))
     _check_markup_callback_lengths(eaadhaar_choice_keyboard())
     out_kb = output_followup_keyboard()
     _check_markup_callback_lengths(out_kb)
@@ -55,15 +64,33 @@ def test_all_keyboards_valid_callback_lengths(tmp_path) -> None:
         sess.assets.append(
             ProcessedAsset(asset_id="a1", raw_path=tmp_path / "r.png", processed_path=tmp_path / "p.png")
         )
-        _check_markup_callback_lengths(session_editor_keyboard(sess, prefs))
+        ed_kb = session_editor_keyboard(sess, prefs)
+        _check_markup_callback_lengths(ed_kb)
+        first_row_cbs = [b.callback_data for b in ed_kb.inline_keyboard[0]]
+        assert first_row_cbs == ["mode:id_card", "mode:passport_photo", "mode:form_upload"]
+        all_cbs = [b.callback_data for row in ed_kb.inline_keyboard for b in row]
+        if mode == JobMode.PASSPORT_PHOTO:
+            assert "ped:strip" in all_cbs
         if mode == JobMode.FORM_UPLOAD:
             sess.form_slot_key = "signature"
             _check_markup_callback_lengths(session_editor_keyboard(sess, prefs))
 
+        banner = tmp_path / f"banner_{mode.value}.png"
+        _create_studio_banner_png(banner, mode)
+        assert banner.exists() and banner.stat().st_size > 1000
+        assert build_studio_home_caption(sess)
 
-def test_dispatcher_builds_cleanly(tmp_path) -> None:
-    settings = Settings(bot_token="123456:TEST", prefs_db_path=tmp_path / "prefs.sqlite3")
+
+def test_menu_commands_and_chat_tracking(tmp_path) -> None:
+    assert [c.command for c in MENU_COMMANDS] == ["start", "settings", "privacy", "wipe"]
     mgr = EphemeralSessionManager()
+    mgr.track_chat_message(42, 100)
+    mgr.track_chat_message(42, 101)
+    mgr.track_chat_message(42, 100)
+    assert mgr.pop_chat_messages(42) == [100, 101]
+    assert mgr.pop_chat_messages(42) == []
+
+    settings = Settings(bot_token="123456:TEST", prefs_db_path=tmp_path / "prefs.sqlite3")
     store = PreferencesStore(settings.prefs_db_path)
     dp = build_dispatcher(settings, mgr, store)
     assert dp is not None

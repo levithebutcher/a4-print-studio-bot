@@ -10,8 +10,6 @@ from typing import Literal
 class JobMode(str, Enum):
     ID_CARD = "id_card"
     PASSPORT_PHOTO = "passport_photo"
-    DOCUMENT = "document"
-    BATCH_SHEET = "batch_sheet"
     FORM_UPLOAD = "form_upload"
 
 
@@ -155,6 +153,7 @@ class PrintSession:
     enhance_override: EnhancementMode | None = None
     cut_guides_override: CutGuideStyle | None = None
     pdf_password_protected_path: Path | None = None
+    studio_card_message_id: int | None = None
     preview_message_ids: list[int] = field(default_factory=list)
     ephemeral_message_ids: list[int] = field(default_factory=list)
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))

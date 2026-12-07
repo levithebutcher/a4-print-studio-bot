@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from pathlib import Path
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
-from aiogram.types import FSInputFile, InputMediaPhoto, Message, ReactionTypeEmoji
+from aiogram.types import FSInputFile, InlineKeyboardMarkup, InputMediaPhoto, Message, ReactionTypeEmoji
+from PIL import Image, ImageDraw, ImageFont
 
-from bot.keyboards import output_followup_keyboard, session_editor_keyboard
+from bot.keyboards import output_followup_keyboard, session_editor_keyboard, start_menu_keyboard
 from bot.models import JobMode, PrintSession
 from bot.privacy import EphemeralSessionManager, secure_wipe_file
 from bot.service import build_form_upload_output_sync, build_session_output_sync, resolve_form_slot
@@ -21,10 +23,101 @@ PRIVACY_TEXT = (
     "<blockquote>• <b>100% Local Processing:</b> Photos, ID cards, signatures &amp; PDFs never leave this server or go to external AI clouds.\n"
     "• <b>Zero Disk Retention:</b> Uploaded files and passwords live only in an isolated temp workspace and wipe automatically.\n"
     "• <b>Metadata Stripped:</b> EXIF/GPS tags &amp; PDF author info are erased before export.</blockquote>\n"
-    "<blockquote expandable>🛡️ <b>Cyber Cafe Safety Controls</b>\n"
+    "<blockquote expandable>🛡️ <b>Safety Controls</b>\n"
     "• Turn on <i>Auto-Delete Bot Output</i> in /settings (5m or 15m) on shared PCs.\n"
-    "• Tap <b>🗑️ Delete Output &amp; Wipe Session</b> on any delivered file, or run /wipe anytime to clear previews, prompts &amp; temp files.</blockquote>"
+    "• Use /wipe anytime to erase your entire chat history, previews, delivered PDFs &amp; temp files.</blockquote>"
 )
+
+
+def _load_banner_font(size: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    for name in ("DejaVuSans-Bold.ttf", "arialbd.ttf", "LiberationSans-Bold.ttf", "arial.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def _create_studio_banner_png(out_path: Path, active_mode: JobMode) -> None:
+    """Render a crisp 900x360 single-card studio banner highlighting the active tab."""
+    w, h = 900, 360
+    img = Image.new("RGB", (w, h), (15, 23, 42))
+    draw = ImageDraw.Draw(img)
+
+    # Subtle top accent gradient bar matching active mode
+    accent_map = {
+        JobMode.ID_CARD: (59, 130, 246),
+        JobMode.PASSPORT_PHOTO: (14, 165, 233),
+        JobMode.FORM_UPLOAD: (16, 185, 129),
+    }
+    accent = accent_map.get(active_mode, (59, 130, 246))
+    draw.rectangle([0, 0, w, 8], fill=accent)
+    draw.rounded_rectangle([32, 30, w - 32, h - 30], radius=20, fill=(22, 33, 56), outline=(51, 65, 85), width=2)
+
+    title_font = _load_banner_font(38)
+    sub_font = _load_banner_font(20)
+    pill_font = _load_banner_font(21)
+
+    draw.text((64, 62), "PrintReady Studio", fill=(248, 250, 252), font=title_font)
+    draw.text((64, 114), "Single-Card Workspace  •  300 DPI Calibrated A4 & Exam Exports", fill=(148, 163, 184), font=sub_font)
+
+    tabs = [
+        (JobMode.ID_CARD, "ID Card (CR80)"),
+        (JobMode.PASSPORT_PHOTO, "Photo Print Sheet"),
+        (JobMode.FORM_UPLOAD, "Exam / Form"),
+    ]
+    pill_w = 248
+    gap = 20
+    start_x = 64
+    py = 176
+    ph = 68
+    for idx, (mode, label) in enumerate(tabs):
+        px = start_x + idx * (pill_w + gap)
+        is_active = mode == active_mode
+        fill_col = accent if is_active else (30, 41, 59)
+        outline_col = (248, 250, 252) if is_active else (71, 85, 105)
+        txt_col = (255, 255, 255) if is_active else (148, 163, 184)
+        draw.rounded_rectangle([px, py, px + pill_w, py + ph], radius=14, fill=fill_col, outline=outline_col, width=2)
+        bbox = draw.textbbox((0, 0), label, font=pill_font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        draw.text((px + (pill_w - tw) / 2 - bbox[0], py + (ph - th) / 2 - bbox[1]), label, fill=txt_col, font=pill_font)
+
+    hint_map = {
+        JobMode.ID_CARD: "Upload Front / Back photo or e-Aadhaar PDF below",
+        JobMode.PASSPORT_PHOTO: "Upload a portrait photo — Name + Date & A4 sheet ready",
+        JobMode.FORM_UPLOAD: "Pick an exam preset below & upload photo or signature",
+    }
+    draw.text((64, 276), hint_map.get(active_mode, "Upload photo or PDF below"), fill=(203, 213, 225), font=sub_font)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, format="PNG", compress_level=4)
+
+
+def build_studio_home_caption(session: PrintSession) -> str:
+    """Build concise HTML caption for the Option-B single studio card before upload."""
+    if session.mode == JobMode.PASSPORT_PHOTO:
+        return (
+            "🖼️ <b>Photo Print Sheet Studio</b>\n"
+            "<blockquote>Send a portrait photo — frame cleanly, switch white/blue/gray backdrop, "
+            "add your <b>Name / Date</b>, and export calibrated A4 sheets.</blockquote>\n"
+            "👇 <i>Drop your photo now or switch tabs above anytime.</i>"
+        )
+    if session.mode == JobMode.FORM_UPLOAD:
+        preset_name, slot_spec, _ = resolve_form_slot(session)
+        return (
+            f"📝 <b>Exam &amp; Govt Form Formatter</b>\n"
+            f"<blockquote>🏛️ <b>Active Portal:</b> {preset_name} ({slot_spec.label})\n"
+            f"📐 <b>Target:</b> <code>{slot_spec.width_px}×{slot_spec.height_px} px</code> • "
+            f"<code>{slot_spec.min_kb:g}–{slot_spec.max_kb:g} KB {slot_spec.format}</code></blockquote>\n"
+            "👇 <i>Pick an exam below or upload your photo / signature now.</i>"
+        )
+    return (
+        "🪪 <b>ID Card Studio</b> <i>(CR80: 85.6 × 54 mm)</i>\n"
+        "<blockquote>Send Front photo, Front + Back album, or an <b>e-Aadhaar / e-PAN PDF or image</b> "
+        "— auto-crops cards to exact millimeter print size.</blockquote>\n"
+        "👇 <i>Drop your card photo/PDF now or switch tabs above anytime.</i>"
+    )
 
 
 async def try_react(message: Message | None, emoji: str = "⚡") -> None:
@@ -35,10 +128,29 @@ async def try_react(message: Message | None, emoji: str = "⚡") -> None:
         await message.react([ReactionTypeEmoji(emoji=emoji)])
 
 
-def track_ephemeral(session: PrintSession | None, msg: Message | None) -> None:
+def track_chat_msg(
+    session_mgr: EphemeralSessionManager | None,
+    chat_id: int,
+    msg_or_id: Message | int | None,
+) -> None:
+    """Record message ID in manager so /wipe can clear the whole chat cleanly."""
+    if session_mgr is None or msg_or_id is None:
+        return
+    mid = msg_or_id.message_id if isinstance(msg_or_id, Message) else int(msg_or_id)
+    session_mgr.track_chat_message(chat_id, mid)
+
+
+def track_ephemeral(
+    session: PrintSession | None,
+    msg: Message | None,
+    session_mgr: EphemeralSessionManager | None = None,
+) -> None:
     """Track temporary prompt/status messages so they can be auto-cleaned cleanly."""
-    if session is not None and msg is not None and msg.message_id not in session.ephemeral_message_ids:
+    if msg is None:
+        return
+    if session is not None and msg.message_id not in session.ephemeral_message_ids:
         session.ephemeral_message_ids.append(msg.message_id)
+        track_chat_msg(session_mgr, session.chat_id, msg.message_id)
 
 
 async def cleanup_ephemeral_messages(bot: Bot, chat_id: int, session: PrintSession | None) -> None:
@@ -71,23 +183,118 @@ async def cleanup_preview_messages(
     session.preview_message_ids = remaining
 
 
+async def wipe_entire_chat(
+    bot: Bot,
+    chat_id: int,
+    session_mgr: EphemeralSessionManager,
+    extra_message_ids: list[int] | None = None,
+) -> bool:
+    """Erase all tracked chat messages (studio card, uploads, commands, PDFs) & wipe temp workspace."""
+    session = session_mgr.get_session(chat_id)
+    mids: set[int] = set(session_mgr.pop_chat_messages(chat_id))
+    if session is not None:
+        mids.update(session.ephemeral_message_ids)
+        mids.update(session.preview_message_ids)
+        if session.studio_card_message_id is not None:
+            mids.add(session.studio_card_message_id)
+    if extra_message_ids:
+        mids.update(extra_message_ids)
+
+    wiped = session_mgr.clear_session(chat_id)
+    for mid in sorted(mids, reverse=True):
+        with contextlib.suppress(Exception):
+            await bot.delete_message(chat_id=chat_id, message_id=mid)
+    return wiped
+
+
 async def send_ephemeral_status(
     bot: Bot,
     chat_id: int,
     session: PrintSession | None,
     text: str,
     reply_to_message: Message | None = None,
+    session_mgr: EphemeralSessionManager | None = None,
 ) -> Message | None:
-    """Send a temporary progress/prompt card and track it for automatic cleanup."""
+    """Update studio card caption in place when available; otherwise send an ephemeral status note."""
+    if session is not None and session.studio_card_message_id is not None:
+        with contextlib.suppress(Exception):
+            await bot.edit_message_caption(
+                chat_id=chat_id,
+                message_id=session.studio_card_message_id,
+                caption=text,
+            )
+            return None
     try:
         if reply_to_message is not None:
             sent = await reply_to_message.answer(text)
         else:
             sent = await bot.send_message(chat_id=chat_id, text=text)
-        track_ephemeral(session, sent)
+        track_ephemeral(session, sent, session_mgr=session_mgr)
         return sent
     except Exception:
         return None
+
+
+async def send_or_update_studio_home(
+    bot: Bot,
+    chat_id: int,
+    session: PrintSession,
+    session_mgr: EphemeralSessionManager | None = None,
+    reply_to_message: Message | None = None,
+    edit_message: Message | None = None,
+    custom_caption: str | None = None,
+    custom_markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    """Render or update the single /start studio Photo Card in place (zero chat clutter)."""
+    banner_path = session.workspace_dir / f"studio_banner_{session.mode.value}.png"
+    await asyncio.to_thread(_create_studio_banner_png, banner_path, session.mode)
+    caption = custom_caption or build_studio_home_caption(session)
+    markup = custom_markup or start_menu_keyboard(session.mode, session.form_preset_id)
+
+    target_mid = edit_message.message_id if edit_message is not None else session.studio_card_message_id
+    try:
+        if target_mid is not None:
+            try:
+                await bot.edit_message_media(
+                    chat_id=chat_id,
+                    message_id=target_mid,
+                    media=InputMediaPhoto(media=FSInputFile(banner_path), caption=caption),
+                    reply_markup=markup,
+                )
+                session.studio_card_message_id = target_mid
+                track_chat_msg(session_mgr, chat_id, target_mid)
+                await cleanup_ephemeral_messages(bot, chat_id, session)
+                return
+            except TelegramBadRequest as exc:
+                if "message is not modified" in str(exc).lower():
+                    await cleanup_ephemeral_messages(bot, chat_id, session)
+                    return
+                logger.debug("studio card edit_media fallback: %s", exc)
+
+        if reply_to_message is not None:
+            sent = await reply_to_message.answer_photo(
+                photo=FSInputFile(banner_path),
+                caption=caption,
+                reply_markup=markup,
+            )
+        else:
+            sent = await bot.send_photo(
+                chat_id=chat_id,
+                photo=FSInputFile(banner_path),
+                caption=caption,
+                reply_markup=markup,
+            )
+        old_mid = session.studio_card_message_id
+        session.studio_card_message_id = sent.message_id
+        track_chat_msg(session_mgr, chat_id, sent.message_id)
+        if old_mid is not None and old_mid != sent.message_id:
+            with contextlib.suppress(Exception):
+                await bot.delete_message(chat_id=chat_id, message_id=old_mid)
+        await cleanup_ephemeral_messages(bot, chat_id, session)
+    except TelegramRetryAfter as exc:
+        await asyncio.sleep(exc.retry_after)
+    finally:
+        secure_wipe_file(banner_path)
 
 
 async def send_or_update_preview(
@@ -97,8 +304,9 @@ async def send_or_update_preview(
     prefs_store: PreferencesStore,
     reply_to_message: Message | None = None,
     edit_message: Message | None = None,
+    session_mgr: EphemeralSessionManager | None = None,
 ) -> None:
-    """Render an updated preview (A4 sheet or Form Upload studio card) and edit or send it."""
+    """Render an updated preview (A4 sheet or Form Upload studio card) into the single studio card."""
     prefs = await prefs_store.get(chat_id)
     markup = session_editor_keyboard(session, prefs)
 
@@ -128,16 +336,21 @@ async def send_or_update_preview(
             "<i>Print PDF at <b>Actual Size (100%)</b> on A4 for exact millimeter accuracy.</i>"
         )
 
+    target_mid = edit_message.message_id if edit_message is not None else session.studio_card_message_id
     try:
-        if edit_message is not None:
+        if target_mid is not None:
             try:
-                await edit_message.edit_media(
+                await bot.edit_message_media(
+                    chat_id=chat_id,
+                    message_id=target_mid,
                     media=InputMediaPhoto(
                         media=FSInputFile(preview_path),
                         caption=caption,
                     ),
                     reply_markup=markup,
                 )
+                session.studio_card_message_id = target_mid
+                track_chat_msg(session_mgr, chat_id, target_mid)
                 await cleanup_ephemeral_messages(bot, chat_id, session)
                 return
             except TelegramBadRequest as exc:
@@ -151,10 +364,11 @@ async def send_or_update_preview(
             sent = await reply_to_message.answer_photo(photo=photo_file, caption=caption, reply_markup=markup)
         else:
             sent = await bot.send_photo(chat_id=chat_id, photo=photo_file, caption=caption, reply_markup=markup)
-        old_keep = sent.message_id
+        session.studio_card_message_id = sent.message_id
+        track_chat_msg(session_mgr, chat_id, sent.message_id)
         session.preview_message_ids.append(sent.message_id)
         await cleanup_ephemeral_messages(bot, chat_id, session)
-        await cleanup_preview_messages(bot, chat_id, session, keep_message_id=old_keep)
+        await cleanup_preview_messages(bot, chat_id, session, keep_message_id=sent.message_id)
     except TelegramRetryAfter as exc:
         await asyncio.sleep(exc.retry_after)
     finally:
@@ -179,6 +393,7 @@ async def export_and_send_form_file(
     chat_id: int,
     session: PrintSession,
     prefs_store: PreferencesStore,
+    session_mgr: EphemeralSessionManager | None = None,
 ) -> None:
     """Export and send the exact-pixel, exact-KB form photo/signature as a Document (no Telegram re-compression)."""
     prefs = await prefs_store.get(chat_id)
@@ -208,6 +423,7 @@ async def export_and_send_form_file(
             caption=caption,
             reply_markup=output_followup_keyboard(),
         )
+        track_chat_msg(session_mgr, chat_id, doc_msg.message_id)
         if prefs.auto_delete_output_sec > 0:
             asyncio.create_task(
                 _schedule_message_autodelete(bot, chat_id, [doc_msg.message_id], prefs.auto_delete_output_sec)
@@ -239,8 +455,6 @@ async def export_and_send_print_files(
     filename_map = {
         JobMode.ID_CARD: "A4_ID_Card_Print.pdf",
         JobMode.PASSPORT_PHOTO: "A4_Passport_Photos.pdf",
-        JobMode.BATCH_SHEET: "A4_Batch_Cards_Sheet.pdf",
-        JobMode.DOCUMENT: "A4_Document_Print.pdf",
     }
     pdf_name = filename_map.get(session.mode, "A4_Print_Ready.pdf")
     sent_ids: list[int] = []
@@ -261,6 +475,7 @@ async def export_and_send_print_files(
             reply_markup=output_followup_keyboard(),
         )
         sent_ids.append(doc_msg.message_id)
+        track_chat_msg(session_mgr, chat_id, doc_msg.message_id)
 
         for idx, png_path in enumerate(bundle.hires_png_paths, start=1):
             png_msg = await bot.send_document(
@@ -269,6 +484,7 @@ async def export_and_send_print_files(
                 caption=f"🖼️ Page {idx} ({prefs.default_dpi} DPI lossless PNG)",
             )
             sent_ids.append(png_msg.message_id)
+            track_chat_msg(session_mgr, chat_id, png_msg.message_id)
 
         if prefs.auto_delete_output_sec > 0:
             asyncio.create_task(

@@ -16,6 +16,7 @@ from bot.handlers.common import (
     cleanup_ephemeral_messages,
     send_ephemeral_status,
     send_or_update_preview,
+    track_chat_msg,
     track_ephemeral,
     try_react,
 )
@@ -72,13 +73,14 @@ async def _ingest_images_into_session(
             session = session_mgr.create_session(chat_id, mode=JobMode.ID_CARD)
         elif current_state == PrintBotStates.waiting_back_side.state:
             await state.clear()
-        elif session.mode not in {JobMode.BATCH_SHEET, JobMode.DOCUMENT} and len(session.assets) >= 2:
-            # Starting a fresh ID card / passport job automatically wipes previous cards
+        elif len(session.assets) >= 2:
+            # Starting a fresh ID card job automatically wipes previous cards while preserving studio card
+            keep_mid = session.studio_card_message_id
             mode_keep = session.mode
             session = session_mgr.create_session(chat_id, mode=mode_keep)
+            session.studio_card_message_id = keep_mid
         elif session.mode == JobMode.ID_CARD and len(session.assets) == 1 and current_state != PrintBotStates.waiting_back_side.state:
-            # If user sent a single photo, then sends another directly without clicking Add Back,
-            # treat the 2nd photo cleanly as Back side if <2 assets!
+            # Treat 2nd photo cleanly as Back side if <2 assets
             pass
 
         if session.mode in {JobMode.PASSPORT_PHOTO, JobMode.FORM_UPLOAD} and len(image_paths) >= 1:
@@ -89,8 +91,6 @@ async def _ingest_images_into_session(
         status_hint = {
             JobMode.PASSPORT_PHOTO: "Framing portrait &amp; preparing studio preview...",
             JobMode.FORM_UPLOAD: "Formatting exact portal dimensions &amp; KB target...",
-            JobMode.DOCUMENT: "Deskewing page &amp; removing shadows...",
-            JobMode.BATCH_SHEET: "Auto-cropping card to 85.6×54 mm &amp; packing sheet...",
         }.get(session.mode, "Detecting card corners &amp; preparing A4 layout...")
         await send_ephemeral_status(
             bot=bot,
@@ -98,6 +98,7 @@ async def _ingest_images_into_session(
             session=session,
             text=f"⚡ <b>Processing in Studio...</b>\n<blockquote>{status_hint}</blockquote>",
             reply_to_message=reply_msg,
+            session_mgr=session_mgr,
         )
 
         slot_spec = None
@@ -134,15 +135,11 @@ async def _ingest_images_into_session(
                     session=session,
                     prefs_store=prefs_store,
                     reply_to_message=reply_msg,
+                    session_mgr=session_mgr,
                 )
                 return
 
-        max_batch = settings.max_batch_cards if settings is not None else 24
         for idx, img_path in enumerate(image_paths):
-            if session.mode == JobMode.BATCH_SHEET and len(session.assets) >= max_batch:
-                await reply_msg.answer(f"⚠️ Batch queue capped at {max_batch} cards. Tap Print Batch PDF first.")
-                break
-
             label = f"Card {len(session.assets) + 1}"
             if session.mode == JobMode.ID_CARD:
                 label = "Front" if len(session.assets) == 0 else "Back"
@@ -150,12 +147,8 @@ async def _ingest_images_into_session(
                 label = "Portrait"
             elif session.mode == JobMode.FORM_UPLOAD:
                 label = slot_spec.label if slot_spec else "Form Upload"
-            elif session.mode == JobMode.DOCUMENT:
-                label = f"Page {len(session.assets) + 1}"
 
             enh = session.enhance_override or prefs.default_enhance
-            if session.mode == JobMode.DOCUMENT and enh == EnhancementMode.AUTO:
-                enh = EnhancementMode.SCAN_PRO
 
             asset = await asyncio.to_thread(
                 process_raw_image_sync,
@@ -194,6 +187,7 @@ async def _ingest_images_into_session(
             session=session,
             prefs_store=prefs_store,
             reply_to_message=reply_msg,
+            session_mgr=session_mgr,
         )
 
 
@@ -248,7 +242,7 @@ async def _handle_pdf_file(
             "<i>e-Aadhaar tip: First 4 letters of Name (CAPS) + Birth Year, e.g. <code>RAVI1990</code></i></blockquote>\n"
             "<i>Your password is never saved or logged.</i>"
         )
-        track_ephemeral(session, sent)
+        track_ephemeral(session, sent, session_mgr=session_mgr)
         return
 
     await _process_unlocked_pdf(
@@ -276,6 +270,7 @@ async def _process_unlocked_pdf(
         session=session,
         text="📄 <b>Analyzing PDF...</b>\n<blockquote>Rendering high-DPI pages &amp; checking for e-Aadhaar cutout.</blockquote>",
         reply_to_message=message,
+        session_mgr=session_mgr,
     )
     try:
         pages, is_eaadhaar = await asyncio.to_thread(
@@ -288,7 +283,7 @@ async def _process_unlocked_pdf(
     except ValueError:
         await cleanup_ephemeral_messages(message.bot, message.chat.id, session)
         sent = await message.answer("❌ <b>Wrong PDF password.</b> Reply again with the correct password, or send /wipe to cancel.")
-        track_ephemeral(session, sent)
+        track_ephemeral(session, sent, session_mgr=session_mgr)
         return
 
     if not pages:
@@ -337,26 +332,17 @@ async def _process_unlocked_pdf(
             session=session,
             prefs_store=prefs_store,
             reply_to_message=message,
+            session_mgr=session_mgr,
         )
         return
 
-    # Otherwise ingest PDF pages as images (either Document pages or Card detection)
+    # Otherwise ingest PDF pages (cap at 2 cards in ID Card mode)
     temp_imgs: list[Path] = []
-    for idx, p_bgr in enumerate(pages):
+    for idx, p_bgr in enumerate(pages[:2] if session.mode == JobMode.ID_CARD else pages[:1]):
         fp = session.workspace_dir / f"tmp_pdf_{idx}_{uuid.uuid4().hex[:6]}.png"
         await asyncio.to_thread(save_clean_image, p_bgr, fp)
         temp_imgs.append(fp)
     secure_wipe_file(pdf_path)
-
-    if len(pages) > 1 and session.mode == JobMode.ID_CARD:
-        session.mode = JobMode.DOCUMENT
-
-    # Wait: if single-page e-Aadhaar was detected without ID_CARD mode, offer choice; else ingest directly
-    if is_eaadhaar and session.mode == JobMode.DOCUMENT:
-        await message.answer(
-            "📄 <b>Aadhaar PDF Detected</b> — processing pages. Use /id if you want CR80 card extraction.",
-            reply_markup=eaadhaar_choice_keyboard(),
-        )
 
     prefs = await prefs_store.get(message.chat.id)
     for idx, img_p in enumerate(temp_imgs):
@@ -365,9 +351,9 @@ async def _process_unlocked_pdf(
             raw_path=img_p,
             workspace_dir=session.workspace_dir,
             mode=session.mode,
-            enhance_mode=EnhancementMode.SCAN_PRO if session.mode == JobMode.DOCUMENT else prefs.default_enhance,
-            crop_mode=CropMode.SMART_FIT if session.mode == JobMode.DOCUMENT else CropMode.AUTO_PERSPECTIVE,
-            label=f"Page {idx + 1}",
+            enhance_mode=prefs.default_enhance,
+            crop_mode=CropMode.AUTO_PERSPECTIVE,
+            label="Front" if idx == 0 else "Back",
         )
         session.assets.append(asset)
         secure_wipe_file(img_p)
@@ -378,6 +364,7 @@ async def _process_unlocked_pdf(
         session=session,
         prefs_store=prefs_store,
         reply_to_message=message,
+        session_mgr=session_mgr,
     )
 
 
@@ -400,6 +387,8 @@ async def handle_pdf_password_reply(
     await state.clear()
     session.pdf_password_protected_path = None
     await try_react(message, "🔓")
+    with contextlib.suppress(Exception):
+        await message.delete()
     await cleanup_ephemeral_messages(message.bot, message.chat.id, session)
 
     with contextlib.suppress(Exception):
@@ -427,6 +416,7 @@ async def handle_photo(
         return
 
     await try_react(message, "⚡")
+    track_chat_msg(session_mgr, message.chat.id, message.message_id)
     session = session_mgr.get_or_create_session(message.chat.id, default_mode=JobMode.ID_CARD)
     largest = message.photo[-1]
     dl_path = session.workspace_dir / f"dl_{uuid.uuid4().hex[:10]}.jpg"
@@ -488,6 +478,7 @@ async def handle_document(
         return
 
     await try_react(message, "⚡")
+    track_chat_msg(session_mgr, message.chat.id, message.message_id)
     session = session_mgr.get_or_create_session(message.chat.id, default_mode=JobMode.ID_CARD)
     dl_ext = ".pdf" if is_pdf else (ext or ".png")
     dl_path = session.workspace_dir / f"dl_{uuid.uuid4().hex[:10]}{dl_ext}"

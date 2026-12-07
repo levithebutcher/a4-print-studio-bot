@@ -11,13 +11,15 @@ from aiogram.types import CallbackQuery, Message
 from bot.handlers.common import (
     PRIVACY_TEXT,
     cleanup_ephemeral_messages,
-    cleanup_preview_messages,
     export_and_send_form_file,
     export_and_send_print_files,
     send_ephemeral_status,
     send_or_update_preview,
+    send_or_update_studio_home,
+    track_chat_msg,
     track_ephemeral,
     try_react,
+    wipe_entire_chat,
 )
 from bot.handlers.states import PrintBotStates
 from bot.keyboards import (
@@ -27,12 +29,12 @@ from bot.keyboards import (
     passport_more_sizes_keyboard,
     session_editor_keyboard,
     settings_keyboard,
+    start_menu_keyboard,
 )
 from bot.models import (
     AttireStyle,
     CropMode,
     CutGuideStyle,
-    DocMarginPreset,
     EnhancementMode,
     IdLayout,
     JobMode,
@@ -71,34 +73,55 @@ async def cb_select_mode(
     call: CallbackQuery,
     state: FSMContext,
     session_mgr: EphemeralSessionManager,
+    prefs_store: PreferencesStore,
 ) -> None:
     await state.clear()
     chat_id = call.message.chat.id
-    old_sess = session_mgr.get_session(chat_id)
-    if old_sess is not None:
-        await cleanup_ephemeral_messages(call.bot, chat_id, old_sess)
     mode_val = call.data.split(":", 1)[1]
     mode = JobMode(mode_val)
-    sess = session_mgr.create_session(chat_id, mode=mode)
-    if mode == JobMode.FORM_UPLOAD:
-        sent = await call.message.answer(
-            "📝 <b>Exam &amp; Govt Form Formatter</b>\n"
-            "<blockquote>Select an exam/portal preset below or send your photo/signature right away:</blockquote>",
-            reply_markup=form_preset_picker_keyboard(sess.form_preset_id),
-        )
-        track_ephemeral(sess, sent)
-        await call.answer()
-        return
 
-    prompts = {
-        JobMode.ID_CARD: "🪪 <b>ID Card Mode Ready</b>\n<blockquote>Send the Front photo (or Front + Back together, or an e-Aadhaar PDF).</blockquote>",
-        JobMode.PASSPORT_PHOTO: "🖼️ <b>Photo Print Sheet Studio Ready</b>\n<blockquote>Send a portrait photo — I will frame it cleanly for passport/visa &amp; build an editable A4 sheet.</blockquote>",
-        JobMode.DOCUMENT: "📄 <b>Document Scan Mode Ready</b>\n<blockquote>Send document photos or a PDF to deskew, remove shadows &amp; fit A4 cleanly.</blockquote>",
-        JobMode.BATCH_SHEET: "📦 <b>Batch Sheet Mode Ready</b>\n<blockquote>Send multiple cards (one by one or as an album) to pack up to 8 per A4 page.</blockquote>",
-    }
-    sent = await call.message.answer(prompts[mode])
-    track_ephemeral(sess, sent)
-    await call.answer()
+    async with session_mgr.get_lock(chat_id):
+        old_sess = session_mgr.get_session(chat_id)
+        if old_sess is not None:
+            await cleanup_ephemeral_messages(call.bot, chat_id, old_sess)
+            # Seamless 1-tap mode switch when switching single-photo modes with an uploaded portrait
+            if (
+                old_sess.assets
+                and {old_sess.mode, mode} <= {JobMode.PASSPORT_PHOTO, JobMode.FORM_UPLOAD}
+                and old_sess.mode != mode
+            ):
+                old_sess.mode = mode
+                if mode == JobMode.FORM_UPLOAD:
+                    old_sess.form_slot_key = "photo"
+                old_sess.studio_card_message_id = call.message.message_id
+                await call.answer(f"Switched to {'Photo Sheet' if mode == JobMode.PASSPORT_PHOTO else 'Exam Form'}")
+                old_sess.assets[-1] = await asyncio.to_thread(
+                    reprocess_existing_asset_sync,
+                    old_sess.assets[-1],
+                    old_sess,
+                )
+                old_sess.touch()
+                await send_or_update_preview(
+                    bot=call.bot,
+                    chat_id=chat_id,
+                    session=old_sess,
+                    prefs_store=prefs_store,
+                    edit_message=call.message,
+                    session_mgr=session_mgr,
+                )
+                return
+
+        keep_mid = call.message.message_id
+        sess = session_mgr.create_session(chat_id, mode=mode)
+        sess.studio_card_message_id = keep_mid
+        await call.answer()
+        await send_or_update_studio_home(
+            bot=call.bot,
+            chat_id=chat_id,
+            session=sess,
+            session_mgr=session_mgr,
+            edit_message=call.message,
+        )
 
 
 @router.callback_query(F.data.startswith("cfg:"))
@@ -392,12 +415,12 @@ async def cb_photo_studio_edit(
                 await state.update_data(preview_msg_id=call.message.message_id)
                 await call.answer()
                 sent = await call.message.answer(
-                    "🗓️ <b>Name &amp; Date Strip</b>\n"
-                    "<blockquote>Reply with the text to print at the bottom of your photo, "
-                    "or tap the copy button below to copy &amp; edit an example.</blockquote>",
+                    "🏷️ <b>Add Name / Date Strip</b>\n"
+                    "<blockquote>Reply with your Name (e.g. <code>RAHUL SHARMA</code>) or <code>NAME | DATE</code> "
+                    "to print at the bottom of your photo:</blockquote>",
                     reply_markup=name_date_prompt_keyboard(),
                 )
-                track_ephemeral(session, sent)
+                track_ephemeral(session, sent, session_mgr=session_mgr)
             return
 
         if action == "zin":
@@ -466,6 +489,8 @@ async def handle_name_date_reply(
     text = (message.text or "").strip()
     await state.clear()
     await try_react(message, "✅")
+    with contextlib.suppress(Exception):
+        await message.delete()
     async with session_mgr.get_lock(message.chat.id):
         session = session_mgr.get_session(message.chat.id)
         if session is None or not session.assets:
@@ -486,7 +511,7 @@ async def handle_name_date_reply(
             chat_id=message.chat.id,
             session=session,
             prefs_store=prefs_store,
-            reply_to_message=message,
+            session_mgr=session_mgr,
         )
 
 
@@ -518,7 +543,9 @@ async def cb_form_upload_controls(
                         )
                 else:
                     with contextlib.suppress(Exception):
-                        await call.message.delete()
+                        await call.message.edit_reply_markup(
+                            reply_markup=start_menu_keyboard(session.mode, session.form_preset_id)
+                        )
                 await call.answer()
             return
 
@@ -534,7 +561,7 @@ async def cb_form_upload_controls(
                 "<i>Tap a quick template below to copy &amp; edit:</i>",
                 reply_markup=custom_spec_prompt_keyboard(),
             )
-            track_ephemeral(session, sent)
+            track_ephemeral(session, sent, session_mgr=session_mgr)
             return
 
         if prefix == "fm_srch":
@@ -544,24 +571,27 @@ async def cb_form_upload_controls(
                 "🔍 <b>Search Exam / Portal Preset</b>\n"
                 "<blockquote>Type the portal name (e.g. <code>ssc</code>, <code>neet</code>, <code>pan</code>, <code>upsc</code>, <code>ibps</code>).</blockquote>"
             )
-            track_ephemeral(session, sent)
+            track_ephemeral(session, sent, session_mgr=session_mgr)
             return
 
         if prefix == "fm_pre":
             session.mode = JobMode.FORM_UPLOAD
             session.form_preset_id = val
             session.custom_slot_spec_json = None
+            session.studio_card_message_id = call.message.message_id
             reg = get_preset_registry()
             preset = reg.get(val)
             if preset and session.form_slot_key not in preset.slots:
                 session.form_slot_key = next(iter(preset.slots.keys()))
             if not session.assets:
                 await call.answer(f"Selected {preset.short_name if preset else val}")
-                sent = await call.message.answer(
-                    f"✅ <b>{preset.name if preset else val}</b> Selected\n"
-                    "<blockquote>Now send your <b>photo or signature</b>!</blockquote>"
+                await send_or_update_studio_home(
+                    bot=call.bot,
+                    chat_id=chat_id,
+                    session=session,
+                    session_mgr=session_mgr,
+                    edit_message=call.message,
                 )
-                track_ephemeral(session, sent)
                 return
             await call.answer(f"Switched to {preset.short_name if preset else val}")
             session.assets[-1] = await asyncio.to_thread(reprocess_existing_asset_sync, session.assets[-1], session)
@@ -615,12 +645,6 @@ async def cb_form_upload_controls(
 
         if prefix == "fm_exp":
             await call.answer("Generating exact-KB upload file...")
-            await send_ephemeral_status(
-                bot=call.bot,
-                chat_id=chat_id,
-                session=session,
-                text="📦 <b>Packing Portal-Ready Upload File...</b>\n<blockquote>Calibrating exact dimensions &amp; KB budget without compression loss.</blockquote>",
-            )
             with contextlib.suppress(Exception):
                 await call.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
             await export_and_send_form_file(
@@ -628,6 +652,7 @@ async def cb_form_upload_controls(
                 chat_id=chat_id,
                 session=session,
                 prefs_store=prefs_store,
+                session_mgr=session_mgr,
             )
             await cleanup_ephemeral_messages(call.bot, chat_id, session)
 
@@ -652,16 +677,23 @@ async def handle_custom_form_spec_reply(
 
     await state.clear()
     await try_react(message, "✅")
+    with contextlib.suppress(Exception):
+        await message.delete()
     await cleanup_ephemeral_messages(message.bot, message.chat.id, session)
     session.mode = JobMode.FORM_UPLOAD
     session.custom_slot_spec_json = spec.model_dump_json()
 
     if not session.assets:
-        sent = await message.answer(
-            f"✅ <b>Custom Rule Applied:</b> <code>{spec.hint}</code>\n"
-            "<blockquote>Now send your photo or signature!</blockquote>"
+        await send_or_update_studio_home(
+            bot=message.bot,
+            chat_id=message.chat.id,
+            session=session,
+            session_mgr=session_mgr,
+            custom_caption=(
+                f"✅ <b>Custom Rule Applied:</b> <code>{spec.hint}</code>\n"
+                "<blockquote>Now send your <b>photo or signature</b> below!</blockquote>"
+            ),
         )
-        track_ephemeral(session, sent)
         return
 
     session.assets[-1] = await asyncio.to_thread(reprocess_existing_asset_sync, session.assets[-1], session)
@@ -670,7 +702,7 @@ async def handle_custom_form_spec_reply(
         chat_id=message.chat.id,
         session=session,
         prefs_store=prefs_store,
-        reply_to_message=message,
+        session_mgr=session_mgr,
     )
 
 
@@ -685,6 +717,8 @@ async def handle_preset_search_reply(
     reg = get_preset_registry()
     matches = reg.search(query)
     await state.clear()
+    with contextlib.suppress(Exception):
+        await message.delete()
     session = session_mgr.get_or_create_session(message.chat.id, default_mode=JobMode.FORM_UPLOAD)
     await cleanup_ephemeral_messages(message.bot, message.chat.id, session)
     if not matches:
@@ -693,7 +727,7 @@ async def handle_preset_search_reply(
             "<blockquote>Pick one below or tap ✏️ Custom:</blockquote>",
             reply_markup=form_preset_picker_keyboard(),
         )
-        track_ephemeral(session, sent)
+        track_ephemeral(session, sent, session_mgr=session_mgr)
         return
 
     await try_react(message, "✅")
@@ -705,12 +739,12 @@ async def handle_preset_search_reply(
         session.form_slot_key = next(iter(best.slots.keys()))
 
     if not session.assets:
-        sent = await message.answer(
-            f"✅ <b>{best.name}</b> Selected\n"
-            "<blockquote>Now send your photo or signature!</blockquote>",
-            reply_markup=form_preset_picker_keyboard(best.id),
+        await send_or_update_studio_home(
+            bot=message.bot,
+            chat_id=message.chat.id,
+            session=session,
+            session_mgr=session_mgr,
         )
-        track_ephemeral(session, sent)
         return
 
     session.assets[-1] = await asyncio.to_thread(reprocess_existing_asset_sync, session.assets[-1], session)
@@ -719,28 +753,7 @@ async def handle_preset_search_reply(
         chat_id=message.chat.id,
         session=session,
         prefs_store=prefs_store,
-        reply_to_message=message,
-    )
-
-
-@router.callback_query(F.data.startswith("doc_m:"))
-async def cb_doc_margin(
-    call: CallbackQuery,
-    session_mgr: EphemeralSessionManager,
-    prefs_store: PreferencesStore,
-) -> None:
-    session = session_mgr.get_session(call.message.chat.id)
-    if session is None or not session.assets:
-        await call.answer("Session expired.", show_alert=True)
-        return
-    session.doc_margin = DocMarginPreset(call.data.split(":", 1)[1])
-    await call.answer("Updating margin...")
-    await send_or_update_preview(
-        bot=call.bot,
-        chat_id=call.message.chat.id,
-        session=session,
-        prefs_store=prefs_store,
-        edit_message=call.message,
+        session_mgr=session_mgr,
     )
 
 
@@ -785,22 +798,22 @@ async def cb_actions(
     async with session_mgr.get_lock(chat_id):
         if action in {"wipe", "wipe_all"}:
             await state.clear()
-            session = session_mgr.get_session(chat_id)
-            if session is not None:
-                await cleanup_ephemeral_messages(call.bot, chat_id, session)
-                await cleanup_preview_messages(call.bot, chat_id, session)
-            if action == "wipe_all":
-                with contextlib.suppress(Exception):
-                    await call.message.delete()
-            session_mgr.clear_session(chat_id)
-            await call.answer("Deleted output & wiped session!" if action == "wipe_all" else "All temporary files wiped!", show_alert=False)
-            await call.bot.send_message(
-                chat_id=chat_id,
-                text=(
-                    "🔒 <b>Session Wiped Clean</b>\n"
-                    "<blockquote>Delivered files, previews &amp; temporary data have been securely erased.</blockquote>"
-                ),
+            await wipe_entire_chat(
+                call.bot,
+                chat_id,
+                session_mgr,
+                extra_message_ids=[call.message.message_id],
             )
+            await call.answer("Chat & files wiped clean!", show_alert=False)
+            sent = await call.bot.send_message(
+                chat_id=chat_id,
+                text="🔒 <b>Chat &amp; Workspace Wiped Clean</b>",
+            )
+            async def _wipe_toast(msg: Message) -> None:
+                await asyncio.sleep(3.5)
+                with contextlib.suppress(Exception):
+                    await msg.delete()
+            asyncio.create_task(_wipe_toast(sent))
             return
 
         session = session_mgr.get_session(chat_id)
@@ -810,12 +823,6 @@ async def cb_actions(
 
         if action == "print":
             await call.answer("Generating calibrated A4 PDF...")
-            await send_ephemeral_status(
-                bot=call.bot,
-                chat_id=chat_id,
-                session=session,
-                text="🖨️ <b>Building Print-Ready A4 PDF...</b>\n<blockquote>Packing 300/600 DPI layout with cut guides.</blockquote>",
-            )
             with contextlib.suppress(Exception):
                 await call.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
             await export_and_send_print_files(
@@ -835,34 +842,17 @@ async def cb_actions(
                 "🔐 <b>PDF Lock PIN</b>\n"
                 "<blockquote>Reply with a 4–12 character PIN/password to encrypt your output A4 PDF.</blockquote>"
             )
-            track_ephemeral(session, sent)
+            track_ephemeral(session, sent, session_mgr=session_mgr)
             return
 
-        if action == "to_form":
-            session.mode = JobMode.FORM_UPLOAD
-            session.form_slot_key = "photo"
-            await call.answer("Switched to Exam / Form Upload mode")
-            session.assets[-1] = await asyncio.to_thread(
-                reprocess_existing_asset_sync,
-                session.assets[-1],
-                session,
-            )
-        elif action == "to_sheet":
-            session.mode = JobMode.PASSPORT_PHOTO
-            await call.answer("Switched to A4 Print Sheet mode")
-            session.assets[-1] = await asyncio.to_thread(
-                reprocess_existing_asset_sync,
-                session.assets[-1],
-                session,
-            )
-        elif action == "add_back":
+        if action == "add_back":
             await state.set_state(PrintBotStates.waiting_back_side)
             await call.answer()
             sent = await call.message.answer(
                 "📸 <b>Add Card Back Side</b>\n"
                 "<blockquote>Send the <b>Back Side</b> photo of your ID card now.</blockquote>"
             )
-            track_ephemeral(session, sent)
+            track_ephemeral(session, sent, session_mgr=session_mgr)
             return
         elif action == "swap" and len(session.assets) >= 2:
             session.assets[0], session.assets[1] = session.assets[1], session.assets[0]
@@ -935,6 +925,8 @@ async def handle_output_pin_reply(
     pin = (message.text or "").strip()
     await state.clear()
     await try_react(message, "🔐")
+    with contextlib.suppress(Exception):
+        await message.delete()
     session = session_mgr.get_session(message.chat.id)
     if session is None or not session.assets:
         await message.answer("⚠️ Session expired — please send your photo again.")
@@ -942,7 +934,7 @@ async def handle_output_pin_reply(
     await cleanup_ephemeral_messages(message.bot, message.chat.id, session)
     if len(pin) < 3:
         sent = await message.answer("⚠️ PIN too short (use at least 3 characters). Sending unlocked PDF instead.")
-        track_ephemeral(session, sent)
+        track_ephemeral(session, sent, session_mgr=session_mgr)
         pin = None
 
     with contextlib.suppress(Exception):

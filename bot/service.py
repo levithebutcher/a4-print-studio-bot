@@ -103,7 +103,7 @@ def _is_signature_slot(slot_key: str) -> bool:
 
 
 def _target_mm_for_mode(session: PrintSession) -> tuple[float, float]:
-    if session.mode in {JobMode.ID_CARD, JobMode.BATCH_SHEET}:
+    if session.mode == JobMode.ID_CARD:
         return CR80_CARD.width_mm, CR80_CARD.height_mm
     if session.mode == JobMode.PASSPORT_PHOTO:
         spec = PASSPORT_SIZES.get(session.passport_size_key, PASSPORT_SIZES["35x45"])
@@ -226,7 +226,7 @@ def process_raw_image_sync(
         target_w_mm = target_w * 25.4 / dpi_val
         target_h_mm = target_h * 25.4 / dpi_val
     else:
-        is_card = mode in {JobMode.ID_CARD, JobMode.BATCH_SHEET}
+        is_card = mode == JobMode.ID_CARD
         det = detect_and_warp(bgr, crop_mode=crop_mode, is_id_card=is_card)
         confidence = det.confidence
         used_crop = det.used_perspective_crop
@@ -336,14 +336,8 @@ def _compute_placed_items(session: PrintSession, assets_bgr: list[np.ndarray], p
             duplex_offset_x_mm=prefs.duplex_offset_x_mm,
             duplex_offset_y_mm=prefs.duplex_offset_y_mm,
         )
-    if session.mode == JobMode.BATCH_SHEET:
-        return compute_batch_sheet_layout(len(assets_bgr), card_spec=CR80_CARD)
-    if session.mode == JobMode.PASSPORT_PHOTO:
-        spec = resolve_passport_size(session)
-        return compute_passport_grid_layout(spec, count=session.passport_count)
-    # DOCUMENT mode
-    dims = [(img.shape[1], img.shape[0]) for img in assets_bgr]
-    return compute_document_fit_layout(dims, margin_preset=session.doc_margin)
+    spec = resolve_passport_size(session)
+    return compute_passport_grid_layout(spec, count=session.passport_count)
 
 
 def _create_passport_studio_composite(
@@ -594,16 +588,8 @@ def _build_summary(
             edits.append("Level Tilt")
         if edits:
             card_rows.append(f"✨ <b>Active:</b> {' • '.join(edits)}")
-    elif session.mode == JobMode.BATCH_SHEET:
-        header = "📦 <b>Cyber Cafe Batch Sheet</b>"
-        card_rows.append(f"🗂️ <b>Queue:</b> {len(session.assets)} cards → {page_count} A4 page(s)")
-        card_rows.append("📏 <b>Size:</b> <code>85.6 × 54.0 mm</code> each")
-    else:
-        header = "📄 <b>Document A4 Scanner</b>"
-        card_rows.append(f"📑 <b>Pages:</b> {len(session.assets)} page(s) • Margin: {session.doc_margin.value}")
-
     card_rows.append(f"🖨️ <b>Output:</b> {page_count} A4 page(s) • {placed_count} item(s) • ~{min_dpi} DPI")
-    if cut_guides != CutGuideStyle.NONE and session.mode != JobMode.DOCUMENT:
+    if cut_guides != CutGuideStyle.NONE:
         card_rows.append(f"✂️ <b>Cut Guides:</b> {cut_guides.value.replace('_', ' ').title()}")
 
     out_parts = [

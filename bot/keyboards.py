@@ -33,16 +33,43 @@ def _btn(
     return InlineKeyboardButton(text=text, callback_data=callback_data)
 
 
-def start_menu_keyboard() -> InlineKeyboardMarkup:
+def _tab_buttons(active_mode: JobMode | None) -> list[InlineKeyboardButton]:
+    """Persistent Option-B 1-row tab bar (zero Back button, no Settings/Privacy on card)."""
+    tabs = [
+        (JobMode.ID_CARD, "🪪 ID Card", "mode:id_card"),
+        (JobMode.PASSPORT_PHOTO, "🖼️ Photo", "mode:passport_photo"),
+        (JobMode.FORM_UPLOAD, "📝 Form", "mode:form_upload"),
+    ]
+    return [
+        _btn(
+            ("● " if active_mode == mode else "") + lbl,
+            cb,
+            ButtonStyle.PRIMARY if active_mode == mode else None,
+        )
+        for mode, lbl, cb in tabs
+    ]
+
+
+def start_menu_keyboard(
+    active_mode: JobMode | None = JobMode.ID_CARD,
+    form_preset_id: str | None = "ssc",
+) -> InlineKeyboardMarkup:
+    """Single-card Option-B studio home keyboard (tab bar only, no Settings/Privacy/Doc/Batch)."""
     kb = InlineKeyboardBuilder()
-    kb.add(_btn("🪪  ID Card Studio (Aadhaar / PAN / DL)", "mode:id_card", ButtonStyle.PRIMARY))
-    kb.add(_btn("🖼️  Photo Print Sheet (A4 Copies)", "mode:passport_photo", ButtonStyle.PRIMARY))
-    kb.add(_btn("📝  Exam / Job Form (Photo & Sign)", "mode:form_upload", ButtonStyle.SUCCESS))
-    kb.add(_btn("📄  Document & Certificate Scan", "mode:document"))
-    kb.add(_btn("📦  Cyber Cafe Batch (8 Cards / A4)", "mode:batch_sheet"))
-    kb.add(_btn("⚙️  Settings", "cfg:open"))
-    kb.add(_btn("🔒  Privacy", "cfg:privacy"))
-    kb.adjust(1, 1, 1, 1, 1, 2)
+    for b in _tab_buttons(active_mode):
+        kb.add(b)
+    row_sizes = [3]
+
+    if active_mode == JobMode.FORM_UPLOAD:
+        reg = get_preset_registry()
+        for p in reg.all_presets()[:6]:
+            sel = p.id == form_preset_id
+            kb.add(_btn(("✓ " if sel else "") + p.short_name, f"fm_pre:{p.id}", ButtonStyle.PRIMARY if sel else None))
+        kb.add(_btn("✏️ Custom px/KB", "fm_cust:ask", ButtonStyle.PRIMARY))
+        kb.add(_btn("🔍 More Exams", "fm_pick:open"))
+        row_sizes.extend([3, 3, 2])
+
+    kb.adjust(*row_sizes)
     return kb.as_markup()
 
 
@@ -83,7 +110,7 @@ def form_preset_picker_keyboard(selected_id: str | None = None) -> InlineKeyboar
     kb.add(_btn("🔍 Search Exam", "fm_srch:ask"))
     rows.append(2)
 
-    kb.add(_btn("⬅️ Back to Editor", "fm_pick:close"))
+    kb.add(_btn("✕ Close Presets", "fm_pick:close"))
     rows.append(1)
 
     kb.adjust(*rows)
@@ -130,7 +157,7 @@ def passport_more_sizes_keyboard(current_size: str, has_custom: bool = False) ->
             ButtonStyle.PRIMARY if has_custom else None,
         )
     )
-    kb.add(_btn("⬅️ Back", "pp_more:back"))
+    kb.add(_btn("✕ Close", "pp_more:back"))
     kb.adjust(2, 2, 1, 1)
     return kb.as_markup()
 
@@ -148,6 +175,8 @@ def session_editor_keyboard(session: PrintSession, prefs: UserPreferences) -> In
         cur_cut = prefs.cut_guides
 
     if session.mode == JobMode.ID_CARD:
+        for b in _tab_buttons(JobMode.ID_CARD):
+            kb.add(b)
         kb.add(_btn("🖨️ Print A4 PDF", "act:print", ButtonStyle.SUCCESS))
         if len(session.assets) == 1:
             kb.add(_btn("➕ Add Back Side", "act:add_back", ButtonStyle.PRIMARY))
@@ -177,13 +206,16 @@ def session_editor_keyboard(session: PrintSession, prefs: UserPreferences) -> In
         kb.add(_btn("🔐 PIN PDF", "act:print_pin"))
         kb.add(_btn("🗑️ Wipe", "act:wipe", ButtonStyle.DANGER))
 
-        kb.adjust(2, 4, 4, 3, 3)
+        kb.adjust(3, 2, 4, 4, 3, 3)
         return kb.as_markup()
 
     if session.mode == JobMode.PASSPORT_PHOTO:
+        for b in _tab_buttons(JobMode.PASSPORT_PHOTO):
+            kb.add(b)
         kb.add(_btn("🖨️ Print A4 PDF", "act:print", ButtonStyle.SUCCESS))
         kb.add(_btn("🔐 PIN PDF", "act:print_pin"))
-        kb.add(_btn("📝 Exam Upload", "act:to_form", ButtonStyle.PRIMARY))
+        strip_lbl = "🏷️ Clear Name" if session.photo_name_date else "🏷️ Add Name"
+        kb.add(_btn(strip_lbl, "ped:strip", ButtonStyle.PRIMARY if session.photo_name_date else None))
 
         fit = session.photo_fit_mode
         for enum_val, label, cb in (
@@ -236,8 +268,6 @@ def session_editor_keyboard(session: PrintSession, prefs: UserPreferences) -> In
         kb.add(_btn("☀️+", "ped:bplus"))
         kb.add(_btn("☀️-", "ped:bminus"))
         kb.add(_btn("🔄 90°", "act:rotate"))
-        strip_lbl = "🗓️ Clear" if session.photo_name_date else "🗓️ Name+Date"
-        kb.add(_btn(strip_lbl, "ped:strip", ButtonStyle.PRIMARY if session.photo_name_date else None))
         kb.add(_btn("↺ Reset", "ped:reset"))
 
         kb.add(_btn(f"✨ Light Fix: {'On' if session.studio_enhance else 'Off'}", "ped:studio"))
@@ -246,142 +276,104 @@ def session_editor_keyboard(session: PrintSession, prefs: UserPreferences) -> In
         kb.add(_btn(f"✂️ {_cut_label(cur_cut)}", "act:cut_cycle"))
         kb.add(_btn("🗑️ Wipe", "act:wipe", ButtonStyle.DANGER))
 
-        kb.adjust(3, 3, 5, cnt_row_len, 4, 6, 5, 2, 2)
+        kb.adjust(3, 3, 3, 5, cnt_row_len, 4, 6, 4, 2, 2)
         return kb.as_markup()
 
-    if session.mode == JobMode.FORM_UPLOAD:
-        preset_name, slot_spec, _ = resolve_form_slot(session)
-        reg = get_preset_registry()
-        preset = reg.get(session.form_preset_id)
+    # FORM_UPLOAD mode
+    for b in _tab_buttons(JobMode.FORM_UPLOAD):
+        kb.add(b)
+    preset_name, slot_spec, _ = resolve_form_slot(session)
+    reg = get_preset_registry()
+    preset = reg.get(session.form_preset_id)
 
-        kb.add(
-            _btn(
-                f"📤 Download {slot_spec.format} ({slot_spec.width_px}×{slot_spec.height_px})",
-                "fm_exp:send",
-                ButtonStyle.SUCCESS,
-            )
+    kb.add(
+        _btn(
+            f"📤 Download {slot_spec.format} ({slot_spec.width_px}×{slot_spec.height_px})",
+            "fm_exp:send",
+            ButtonStyle.SUCCESS,
         )
-        short_lbl = "Custom Spec" if session.custom_slot_spec_json else (preset.short_name if preset else preset_name)
-        kb.add(_btn(f"🏛️ Portal: {short_lbl} ▾", "fm_pick:open", ButtonStyle.PRIMARY))
-        row_sizes = [1, 1]
+    )
+    short_lbl = "Custom Spec" if session.custom_slot_spec_json else (preset.short_name if preset else preset_name)
+    kb.add(_btn(f"🏛️ Portal: {short_lbl} ▾", "fm_pick:open", ButtonStyle.PRIMARY))
+    row_sizes = [3, 1, 1]
 
-        if not session.custom_slot_spec_json and preset is not None:
-            slot_keys = list(preset.slots.keys())
-            slot_icons = {
-                "photo": "🧑 Photo",
-                "photo_square": "🧑 2×2\"",
-                "signature": "✍️ Sign",
-                "thumb": "👍 Thumb",
-                "postcard": "📮 4×6",
-                "declaration": "📜 Decl.",
-            }
-            for sk in slot_keys:
-                lbl = slot_icons.get(sk, preset.slots[sk].label[:10])
-                sel = sk == session.form_slot_key
-                kb.add(_btn(("✓ " if sel else "") + lbl, f"fm_slot:{sk}", ButtonStyle.PRIMARY if sel else None))
-            row_sizes.append(len(slot_keys))
-        else:
-            kb.add(_btn("✏️ Edit Custom Spec", "fm_cust:ask", ButtonStyle.PRIMARY))
-            row_sizes.append(1)
+    if not session.custom_slot_spec_json and preset is not None:
+        slot_keys = list(preset.slots.keys())
+        slot_icons = {
+            "photo": "🧑 Photo",
+            "photo_square": "🧑 2×2\"",
+            "signature": "✍️ Sign",
+            "thumb": "👍 Thumb",
+            "postcard": "📮 4×6",
+            "declaration": "📜 Decl.",
+        }
+        for sk in slot_keys:
+            lbl = slot_icons.get(sk, preset.slots[sk].label[:10])
+            sel = sk == session.form_slot_key
+            kb.add(_btn(("✓ " if sel else "") + lbl, f"fm_slot:{sk}", ButtonStyle.PRIMARY if sel else None))
+        row_sizes.append(len(slot_keys))
+    else:
+        kb.add(_btn("✏️ Edit Custom Spec", "fm_cust:ask", ButtonStyle.PRIMARY))
+        row_sizes.append(1)
 
-        is_sig = session.form_slot_key in {"signature", "thumb", "declaration"}
-        if is_sig:
-            ink = session.signature_ink_mode
-            for enum_val, label, cb in (
-                (SignatureInkMode.AUTO_BLACK, "Black Ink", "fm_ink:auto_black"),
-                (SignatureInkMode.BLUE_INK, "Blue Ink", "fm_ink:blue_ink"),
-                (SignatureInkMode.CLEAN_ORIGINAL, "Clean Orig", "fm_ink:clean_original"),
-            ):
-                sel = ink == enum_val
-                kb.add(_btn(("✓ " if sel else "") + label, cb, ButtonStyle.PRIMARY if sel else None))
-            row_sizes.append(3)
+    is_sig = session.form_slot_key in {"signature", "thumb", "declaration"}
+    if is_sig:
+        ink = session.signature_ink_mode
+        for enum_val, label, cb in (
+            (SignatureInkMode.AUTO_BLACK, "Black Ink", "fm_ink:auto_black"),
+            (SignatureInkMode.BLUE_INK, "Blue Ink", "fm_ink:blue_ink"),
+            (SignatureInkMode.CLEAN_ORIGINAL, "Clean Orig", "fm_ink:clean_original"),
+        ):
+            sel = ink == enum_val
+            kb.add(_btn(("✓ " if sel else "") + label, cb, ButtonStyle.PRIMARY if sel else None))
+        row_sizes.append(3)
 
-            for label, cb in (("🌗 Contrast+", "ped:cplus"), ("🌗 Contrast-", "ped:cminus"), ("☀️+", "ped:bplus"), ("🔄 90°", "act:rotate")):
-                kb.add(_btn(label, cb))
-            row_sizes.append(4)
-        else:
-            fit = session.photo_fit_mode
-            for enum_val, label, cb in (
-                (PhotoFitMode.AUTO_FACE, "Face Auto", "pfit:auto_face"),
-                (PhotoFitMode.FIT_WHOLE, "Full Photo", "pfit:fit_whole"),
-                (PhotoFitMode.FILL_CENTER, "Fill Center", "pfit:fill_center"),
-            ):
-                sel = fit == enum_val
-                kb.add(_btn(("✓ " if sel else "") + label, cb, ButtonStyle.PRIMARY if sel else None))
-            row_sizes.append(3)
+        for label, cb in (("🌗 Contrast+", "ped:cplus"), ("🌗 Contrast-", "ped:cminus"), ("☀️+", "ped:bplus"), ("🔄 90°", "act:rotate")):
+            kb.add(_btn(label, cb))
+        row_sizes.append(4)
+    else:
+        fit = session.photo_fit_mode
+        for enum_val, label, cb in (
+            (PhotoFitMode.AUTO_FACE, "Face Auto", "pfit:auto_face"),
+            (PhotoFitMode.FIT_WHOLE, "Full Photo", "pfit:fit_whole"),
+            (PhotoFitMode.FILL_CENTER, "Fill Center", "pfit:fill_center"),
+        ):
+            sel = fit == enum_val
+            kb.add(_btn(("✓ " if sel else "") + label, cb, ButtonStyle.PRIMARY if sel else None))
+        row_sizes.append(3)
 
-            bg = session.passport_bg
-            for enum_val, label, cb in (
-                (PassportBgMode.ORIGINAL, "BG Orig", "pp_bg:original"),
-                (PassportBgMode.WHITE, "White", "pp_bg:white"),
-                (PassportBgMode.LIGHT_BLUE, "Blue", "pp_bg:light_blue"),
-                (PassportBgMode.SOFT_GRAY, "Gray", "pp_bg:soft_gray"),
-            ):
-                sel = bg == enum_val
-                kb.add(_btn(("✓ " if sel else "") + label, cb, ButtonStyle.PRIMARY if sel else None))
-            row_sizes.append(4)
+        bg = session.passport_bg
+        for enum_val, label, cb in (
+            (PassportBgMode.ORIGINAL, "BG Orig", "pp_bg:original"),
+            (PassportBgMode.WHITE, "White", "pp_bg:white"),
+            (PassportBgMode.LIGHT_BLUE, "Blue", "pp_bg:light_blue"),
+            (PassportBgMode.SOFT_GRAY, "Gray", "pp_bg:soft_gray"),
+        ):
+            sel = bg == enum_val
+            kb.add(_btn(("✓ " if sel else "") + label, cb, ButtonStyle.PRIMARY if sel else None))
+        row_sizes.append(4)
 
-            for label, cb in (("🔍+", "ped:zin"), ("🔍-", "ped:zout"), ("⬆️", "ped:up"), ("⬇️", "ped:down"), ("⬅️", "ped:left"), ("➡️", "ped:right")):
-                kb.add(_btn(label, cb))
-            row_sizes.append(6)
+        for label, cb in (("🔍+", "ped:zin"), ("🔍-", "ped:zout"), ("⬆️", "ped:up"), ("⬇️", "ped:down"), ("⬅️", "ped:left"), ("➡️", "ped:right")):
+            kb.add(_btn(label, cb))
+        row_sizes.append(6)
 
-            kb.add(_btn("☀️+", "ped:bplus"))
-            kb.add(_btn("☀️-", "ped:bminus"))
-            kb.add(_btn("🔄 90°", "act:rotate"))
-            if slot_spec.allow_name_date_strip:
-                strip_lbl = "🗓️ Clear" if session.photo_name_date else "🗓️ Name+Date"
-                kb.add(_btn(strip_lbl, "ped:strip", ButtonStyle.PRIMARY if session.photo_name_date else None))
-            kb.add(_btn("↺ Reset", "ped:reset"))
-            row_sizes.append(5 if slot_spec.allow_name_date_strip else 4)
+        kb.add(_btn("☀️+", "ped:bplus"))
+        kb.add(_btn("☀️-", "ped:bminus"))
+        kb.add(_btn("🔄 90°", "act:rotate"))
+        if slot_spec.allow_name_date_strip:
+            strip_lbl = "🏷️ Clear Name" if session.photo_name_date else "🏷️ Add Name"
+            kb.add(_btn(strip_lbl, "ped:strip", ButtonStyle.PRIMARY if session.photo_name_date else None))
+        kb.add(_btn("↺ Reset", "ped:reset"))
+        row_sizes.append(5 if slot_spec.allow_name_date_strip else 4)
 
-            kb.add(_btn(f"✨ Light Fix: {'On' if session.studio_enhance else 'Off'}", "ped:studio"))
-            kb.add(_btn(f"🧭 Level Tilt: {'On' if session.align_pose else 'Off'}", "ped:align"))
-            row_sizes.append(2)
-
-        kb.add(_btn("🖼️ A4 Print Sheet", "act:to_sheet", ButtonStyle.PRIMARY))
-        kb.add(_btn("🗑️ Wipe", "act:wipe", ButtonStyle.DANGER))
+        kb.add(_btn(f"✨ Light Fix: {'On' if session.studio_enhance else 'Off'}", "ped:studio"))
+        kb.add(_btn(f"🧭 Level Tilt: {'On' if session.align_pose else 'Off'}", "ped:align"))
         row_sizes.append(2)
 
-        kb.adjust(*row_sizes)
-        return kb.as_markup()
-
-    if session.mode == JobMode.BATCH_SHEET:
-        kb.add(_btn(f"🖨️ Print Batch PDF ({len(session.assets)} cards)", "act:print", ButtonStyle.SUCCESS))
-        kb.add(_btn("🔄 Rotate Last 90°", "act:rotate"))
-        kb.add(_btn(f"🎨 {_enhance_label(cur_enh)}", "act:enh_cycle"))
-        kb.add(_btn(f"✂️ {_cut_label(cur_cut)}", "act:cut_cycle"))
-        kb.add(_btn("🗑️ Clear Queue", "act:wipe", ButtonStyle.DANGER))
-        kb.adjust(1, 2, 2)
-        return kb.as_markup()
-
-    # DOCUMENT mode
-    m = session.doc_margin
-    kb.add(_btn("🖨️ Print A4 PDF", "act:print", ButtonStyle.SUCCESS))
-    kb.add(_btn("🔐 PIN PDF", "act:print_pin"))
-
-    for enum_val, label, cb in (
-        (DocMarginPreset.STANDARD, "Margin 10mm", "doc_m:standard"),
-        (DocMarginPreset.COMPACT, "Margin 5mm", "doc_m:compact"),
-        (DocMarginPreset.BORDERLESS, "Borderless", "doc_m:borderless"),
-    ):
-        sel = m == enum_val
-        kb.add(_btn(("✓ " if sel else "") + label, cb, ButtonStyle.PRIMARY if sel else None))
-
-    for enum_val, label, cb in (
-        (EnhancementMode.SCAN_PRO, "Scan Pro", "enh:scan_pro"),
-        (EnhancementMode.NATURAL, "Natural", "enh:natural"),
-        (EnhancementMode.BW_PHOTOCOPY, "B&W Saver", "enh:bw_photocopy"),
-        (EnhancementMode.RAW, "Raw", "enh:raw"),
-    ):
-        sel = cur_enh == enum_val
-        kb.add(_btn(("✓ " if sel else "") + label, cb, ButtonStyle.PRIMARY if sel else None))
-
-    kb.add(_btn("🔄 Rotate 90°", "act:rotate"))
-    crop_lbl = "Crop: Auto" if cur_crop == CropMode.AUTO_PERSPECTIVE else "Crop: Full Fit"
-    kb.add(_btn(f"📐 {crop_lbl}", "act:toggle_crop"))
     kb.add(_btn("🗑️ Wipe", "act:wipe", ButtonStyle.DANGER))
+    row_sizes.append(1)
 
-    kb.adjust(2, 3, 4, 3)
+    kb.adjust(*row_sizes)
     return kb.as_markup()
 
 

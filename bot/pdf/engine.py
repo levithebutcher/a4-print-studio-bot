@@ -171,7 +171,7 @@ def generate_a4_pdf(
         pages.setdefault(item.page_index, []).append(item)
 
     max_page = max(pages.keys()) if pages else 0
-    is_doc = job_mode == JobMode.DOCUMENT
+    is_doc = False
 
     for page_idx in range(max_page + 1):
         page_items = pages.get(page_idx, [])

@@ -82,8 +82,21 @@ class EphemeralSessionManager:
         self._ttl = timedelta(seconds=max(60, ttl_seconds))
         self._sessions: dict[int, PrintSession] = {}
         self._locks: dict[int, asyncio.Lock] = {}
+        self._chat_messages: dict[int, list[int]] = {}
         self._reaper_task: asyncio.Task[None] | None = None
         _BASE_TEMP_ROOT.mkdir(parents=True, exist_ok=True)
+
+    def track_chat_message(self, chat_id: int, message_id: int | None) -> None:
+        """Record any message ID in this chat so /wipe can clean the entire chat."""
+        if message_id is None:
+            return
+        ids = self._chat_messages.setdefault(chat_id, [])
+        if message_id not in ids:
+            ids.append(message_id)
+
+    def pop_chat_messages(self, chat_id: int) -> list[int]:
+        """Return and clear all tracked message IDs for this chat."""
+        return self._chat_messages.pop(chat_id, [])
 
     def get_lock(self, chat_id: int) -> asyncio.Lock:
         lock = self._locks.get(chat_id)
