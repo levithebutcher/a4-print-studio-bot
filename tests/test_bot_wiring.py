@@ -68,11 +68,29 @@ def test_all_keyboards_valid_callback_lengths(tmp_path) -> None:
         _check_markup_callback_lengths(ed_kb)
         first_row_cbs = [b.callback_data for b in ed_kb.inline_keyboard[0]]
         assert first_row_cbs == ["mode:id_card", "mode:passport_photo", "mode:form_upload"]
+        last_row_cbs = [b.callback_data for b in ed_kb.inline_keyboard[-1]]
+        if mode in {JobMode.ID_CARD, JobMode.PASSPORT_PHOTO}:
+            assert last_row_cbs == ["act:print"]
+        else:
+            assert last_row_cbs == ["fm_exp:send"]
         all_cbs = [b.callback_data for row in ed_kb.inline_keyboard for b in row]
+        assert "act:wipe" not in all_cbs
+        assert "more:open" in all_cbs
         if mode == JobMode.PASSPORT_PHOTO:
             assert "ped:strip" in all_cbs
+
+        # Verify More options drawer expands secondary tools cleanly
+        sess.show_more_options = True
+        more_kb = session_editor_keyboard(sess, prefs)
+        _check_markup_callback_lengths(more_kb)
+        more_cbs = [b.callback_data for row in more_kb.inline_keyboard for b in row]
+        assert "more:close" in more_cbs
+
         if mode == JobMode.FORM_UPLOAD:
+            sess.show_more_options = False
             sess.form_slot_key = "signature"
+            _check_markup_callback_lengths(session_editor_keyboard(sess, prefs))
+            sess.show_more_options = True
             _check_markup_callback_lengths(session_editor_keyboard(sess, prefs))
 
         banner = tmp_path / f"banner_{mode.value}.png"

@@ -153,6 +153,7 @@ class PrintSession:
     enhance_override: EnhancementMode | None = None
     cut_guides_override: CutGuideStyle | None = None
     pdf_password_protected_path: Path | None = None
+    show_more_options: bool = False
     studio_card_message_id: int | None = None
     preview_message_ids: list[int] = field(default_factory=list)
     ephemeral_message_ids: list[int] = field(default_factory=list)

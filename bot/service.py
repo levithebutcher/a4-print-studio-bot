@@ -598,10 +598,13 @@ def _build_summary(
     ]
 
     seen_warnings: list[str] = []
+    seen_prefixes: set[str] = set()
     for a in session.assets:
         for w in a.warnings:
-            if w not in seen_warnings:
+            prefix = w.split("(", 1)[0].strip() if "(~" in w else w
+            if w not in seen_warnings and prefix not in seen_prefixes:
                 seen_warnings.append(w)
+                seen_prefixes.add(prefix)
     if seen_warnings:
         out_parts.append(
             "<blockquote>⚠️ <b>Quality &amp; Resolution Notes</b>\n"

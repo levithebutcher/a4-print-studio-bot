@@ -91,6 +91,7 @@ async def cb_select_mode(
                 and old_sess.mode != mode
             ):
                 old_sess.mode = mode
+                old_sess.show_more_options = False
                 if mode == JobMode.FORM_UPLOAD:
                     old_sess.form_slot_key = "photo"
                 old_sess.studio_card_message_id = call.message.message_id
@@ -122,6 +123,25 @@ async def cb_select_mode(
             session_mgr=session_mgr,
             edit_message=call.message,
         )
+
+
+@router.callback_query(F.data.startswith("more:"))
+async def cb_toggle_more_options(
+    call: CallbackQuery,
+    session_mgr: EphemeralSessionManager,
+    prefs_store: PreferencesStore,
+) -> None:
+    chat_id = call.message.chat.id
+    session = session_mgr.get_session(chat_id)
+    if session is None or not session.assets:
+        await call.answer("Session expired — send a photo again.", show_alert=True)
+        return
+    action = call.data.split(":", 1)[1]
+    session.show_more_options = action == "open"
+    prefs = await prefs_store.get(chat_id)
+    with contextlib.suppress(Exception):
+        await call.message.edit_reply_markup(reply_markup=session_editor_keyboard(session, prefs))
+    await call.answer()
 
 
 @router.callback_query(F.data.startswith("cfg:"))
@@ -426,7 +446,7 @@ async def cb_photo_studio_edit(
         if action == "zin":
             session.photo_zoom = round(min(1.75, session.photo_zoom + 0.15), 2)
         elif action == "zout":
-            session.photo_zoom = round(max(0.70, session.photo_zoom - 0.15), 2)
+            session.photo_zoom = round(max(0.55, session.photo_zoom - 0.15), 2)
         elif action == "up":
             session.photo_pan_y = round(min(0.36, session.photo_pan_y + 0.06), 2)
         elif action == "down":
